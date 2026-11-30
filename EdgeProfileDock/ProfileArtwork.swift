@@ -18,9 +18,25 @@ enum ProfileArtwork {
         profile.displayName.first.map { String($0).uppercased() } ?? "E"
     }
 
+    private static let portraitCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    /// 资料列表每次刷新都会请求头像，按文件和修改时间缓存解码结果。
     static func portrait(for profile: EdgeProfile, pixels: Int) -> NSImage? {
-        guard let url = profile.avatarURL,
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        guard let url = profile.avatarURL else { return nil }
+        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let key = "\(url.path)#\(pixels)#\(modified?.timeIntervalSince1970 ?? 0)" as NSString
+        if let cached = portraitCache.object(forKey: key) { return cached }
+        guard let image = decodePortrait(at: url, pixels: pixels) else { return nil }
+        portraitCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private static func decodePortrait(at url: URL, pixels: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,

@@ -191,7 +191,7 @@ final class AppModel: ObservableObject {
         errorMessage = nil
         statusMessage = nil
         guard EdgeDataAccess.resetDecision() else {
-            errorMessage = "无法重新申请授权。请点击「打开隐私设置…」，在「完全磁盘访问权限」中允许 EdgeProfileDock。"
+            errorMessage = "无法重新申请授权。请点击「打开文件与文件夹设置…」，在 EdgeProfileDock 下打开 Microsoft Edge。"
             return
         }
         stopDataAccessChecks()

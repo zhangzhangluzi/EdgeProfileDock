@@ -126,7 +126,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         dataAccessRow = stack(.vertical, spacing: 6, [
             dataAccessNotice,
             stack(.horizontal, spacing: 8, [button("申请授权…", #selector(requestDataAccess)),
-                                            button("打开隐私设置…", #selector(openDataAccessSettings)), spacer()])
+                                            button("打开文件与文件夹设置…", #selector(openDataAccessSettings)), spacer()])
         ])
         return group("浏览器资料", [
             stack(.horizontal, spacing: 8, [browserPicker, spacer(), button("刷新资料", #selector(refresh))]),

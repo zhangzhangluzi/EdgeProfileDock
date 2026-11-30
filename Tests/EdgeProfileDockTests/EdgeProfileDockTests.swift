@@ -225,4 +225,26 @@ final class EdgeProfileDockTests: XCTestCase {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path) }
         XCTAssertThrowsError(try Data(contentsOf: unreadable)) { XCTAssertTrue(ProfileReader.isPermissionDenied($0)) }
     }
+
+    func testLocalStateIsParsedOnceUntilFileChanges() throws {
+        let localState = directory.appendingPathComponent("Local State")
+        func write(_ name: String) throws {
+            let json = #"{"profile":{"info_cache":{"Default":{"name":"\#(name)"}}}}"#
+            try Data(json.utf8).write(to: localState, options: .atomic)
+        }
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("Default"), withIntermediateDirectories: true)
+        try write("第一")
+
+        let before = ProfileReader.parseCount
+        let first = try ProfileReader.loadProfiles(for: .edge, localStateURL: localState, userDataRoot: directory)
+        XCTAssertEqual(first.map(\.displayName), ["第一"])
+        XCTAssertTrue(first[0].isAvailable)
+        _ = try ProfileReader.loadProfiles(for: .edge, localStateURL: localState, userDataRoot: directory)
+        XCTAssertEqual(ProfileReader.parseCount - before, 1, "文件未变化时应复用解析结果")
+
+        try write("第二个资料")
+        let second = try ProfileReader.loadProfiles(for: .edge, localStateURL: localState, userDataRoot: directory)
+        XCTAssertEqual(second.map(\.displayName), ["第二个资料"])
+        XCTAssertEqual(ProfileReader.parseCount - before, 2)
+    }
 }

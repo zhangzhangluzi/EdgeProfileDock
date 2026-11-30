@@ -2,6 +2,9 @@ import AppKit
 import ApplicationServices
 
 final class EdgeWindows {
+    /// 没有资料按钮的窗口（开发者工具、网页应用等）最多查找这么多次，之后不再遍历其工具栏。
+    static let maxNameLookups = 4
+
     private struct ProfileStateStamp: Equatable {
         let modified: Date
         let size: UInt64
@@ -12,6 +15,8 @@ final class EdgeWindows {
         let element: AXUIElement
         var profileName: String?
         let observesDestruction: Bool
+        var nameLookups = 0
+        var onCurrentSpace = true
     }
 
     let application: NSRunningApplication
@@ -76,8 +81,10 @@ final class EdgeWindows {
 
     func updateProfiles(_ profiles: [EdgeProfile]) {
         self.profiles = profiles.filter(\.isAvailable)
-        for index in windows.indices {
+        // 不在当前桌面空间的窗口无法重新识别，保留原资料名，回到可见时再更新。
+        for index in windows.indices where windows[index].onCurrentSpace {
             windows[index].profileName = nil
+            windows[index].nameLookups = 0
         }
     }
 
@@ -91,20 +98,28 @@ final class EdgeWindows {
         }
         guard let live: [AXUIElement] = attribute(element, kAXWindowsAttribute) else { return nil }
         needsFollowUp = false
-        windows = live.compactMap { window -> TrackedWindow? in
+        let visible = live.compactMap { window -> TrackedWindow? in
             guard let subrole: String = attribute(window, kAXSubroleAttribute) else {
                 needsFollowUp = true
                 return nil
             }
             guard subrole == kAXStandardWindowSubrole else { return nil }
             let previous = windows.first { CFEqual($0.element, window) }
+            var lookups = previous?.nameLookups ?? 0
+            var name = previous?.profileName
+            if name == nil && lookups < Self.maxNameLookups {
+                name = profileName(in: window)
+                lookups += 1
+            }
             return TrackedWindow(
                 element: window,
-                profileName: previous?.profileName ?? profileName(in: window),
+                profileName: name,
                 observesDestruction: previous?.observesDestruction == true ||
-                    observe(kAXUIElementDestroyedNotification, on: window)
+                    observe(kAXUIElementDestroyedNotification, on: window),
+                nameLookups: lookups
             )
         }
+        windows = visible + offSpaceWindows(excluding: live, visibleCount: visible.count)
 
         let profilesByName = Dictionary(grouping: profiles, by: \.displayName)
         var directories = profilesByName.compactMapValues { $0.count == 1 ? $0.first?.directory : nil }
@@ -118,11 +133,46 @@ final class EdgeWindows {
             if let directory = window.profileName.flatMap({ directories[$0] }) {
                 result[directory, default: []].append(window.element)
             } else {
-                needsFollowUp = true
+                if window.nameLookups < Self.maxNameLookups { needsFollowUp = true }
                 windows[index].profileName = nil
             }
         }
         return result
+    }
+
+    /// 辅助功能只列出当前桌面空间的窗口。切到其他空间或全屏应用时，Edge 的窗口仍在，
+    /// 只是暂时看不到。已识别过资料、尚未关闭的窗口继续保留，避免资料图标随空间切换反复退出和启动。
+    private func offSpaceWindows(excluding live: [AXUIElement], visibleCount: Int) -> [TrackedWindow] {
+        let candidates = windows.filter { tracked in
+            tracked.profileName != nil
+                && !live.contains { CFEqual($0, tracked.element) }
+                && isAlive(tracked.element)
+        }
+        guard !candidates.isEmpty else { return [] }
+        // 以窗口服务器中 Edge 的普通窗口总数为上限，防止已关闭的窗口被继续算作存在。
+        let budget = max(0, Self.normalWindowCount(pid: application.processIdentifier) - visibleCount)
+        return candidates.prefix(budget).map { window in
+            var window = window
+            window.onCurrentSpace = false
+            return window
+        }
+    }
+
+    private func isAlive(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &value) != .invalidUIElement
+    }
+
+    /// 所有桌面空间中该进程的普通窗口数（排除菜单、提示框等小窗口）。读取窗口位置和大小不需要屏幕录制权限。
+    static func normalWindowCount(pid: pid_t) -> Int {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return 0 }
+        return list.filter { info in
+            guard (info[kCGWindowOwnerPID as String] as? Int).map(pid_t.init) == pid,
+                  info[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Double] else { return false }
+            return (bounds["Width"] ?? 0) >= 300 && (bounds["Height"] ?? 0) >= 200
+        }.count
     }
 
     @discardableResult

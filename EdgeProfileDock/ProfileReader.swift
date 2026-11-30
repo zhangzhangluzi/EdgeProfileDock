@@ -22,27 +22,27 @@ enum ProfileReaderError: LocalizedError {
 }
 
 enum ProfileReader {
+    private struct FileStamp: Equatable {
+        let modified: Date
+        let size: UInt64
+        let fileNumber: UInt64
+    }
+
+    /// Local State 有数百 KB。管理窗和每个浏览器的窗口监听都会读取它，
+    /// 文件未变化时共用上一次的解析结果。
+    private static let cacheLock = NSLock()
+    private static var parsedCache: [String: (stamp: FileStamp, infoCache: [String: Any])] = [:]
+    private(set) static var parseCount = 0
+
     static func loadProfiles(for browser: EdgeBrowser) throws -> [EdgeProfile] {
-        let localStateURL = browser.localStateURL
+        try loadProfiles(for: browser, localStateURL: browser.localStateURL, userDataRoot: browser.userDataRoot)
+    }
+
+    static func loadProfiles(for browser: EdgeBrowser, localStateURL: URL, userDataRoot: URL) throws -> [EdgeProfile] {
         guard FileManager.default.fileExists(atPath: localStateURL.path) else {
             throw ProfileReaderError.localStateMissing
         }
-
-        let data: Data
-        do {
-            data = try Data(contentsOf: localStateURL)
-        } catch {
-            // 文件存在却被拒绝读取，通常是系统的「访问其他 App 的数据」保护。
-            throw isPermissionDenied(error) ? ProfileReaderError.accessDenied : ProfileReaderError.localStateUnreadable
-        }
-
-        guard
-            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let profile = json["profile"] as? [String: Any],
-            let infoCache = profile["info_cache"] as? [String: Any]
-        else {
-            throw ProfileReaderError.invalidJSON
-        }
+        let infoCache = try parsedInfoCache(at: localStateURL)
 
         var profiles: [EdgeProfile] = []
         for (directory, value) in infoCache {
@@ -60,7 +60,7 @@ enum ProfileReader {
                 displayName = rawName
             }
 
-            let profileDir = browser.userDataRoot.appendingPathComponent(directory)
+            let profileDir = userDataRoot.appendingPathComponent(directory)
             let available = FileManager.default.fileExists(atPath: profileDir.path)
 
             profiles.append(
@@ -78,6 +78,50 @@ enum ProfileReader {
         return profiles.sorted { lhs, rhs in
             profileSortKey(lhs.directory) < profileSortKey(rhs.directory)
         }
+    }
+
+    private static func parsedInfoCache(at url: URL) throws -> [String: Any] {
+        let stamp = fileStamp(at: url)
+        if let stamp {
+            cacheLock.lock()
+            let cached = parsedCache[url.path]
+            cacheLock.unlock()
+            if let cached, cached.stamp == stamp { return cached.infoCache }
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            // 文件存在却被拒绝读取，通常是系统的「访问其他 App 的数据」保护。
+            throw isPermissionDenied(error) ? ProfileReaderError.accessDenied : ProfileReaderError.localStateUnreadable
+        }
+        guard
+            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let profile = json["profile"] as? [String: Any],
+            let infoCache = profile["info_cache"] as? [String: Any]
+        else {
+            throw ProfileReaderError.invalidJSON
+        }
+
+        cacheLock.lock()
+        parseCount += 1
+        // 读取前后文件戳一致才缓存，避免把写入中途的内容当成最新结果。
+        if let stamp, fileStamp(at: url) == stamp {
+            parsedCache[url.path] = (stamp, infoCache)
+        } else {
+            parsedCache.removeValue(forKey: url.path)
+        }
+        cacheLock.unlock()
+        return infoCache
+    }
+
+    private static func fileStamp(at url: URL) -> FileStamp? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attributes[.modificationDate] as? Date,
+              let size = attributes[.size] as? NSNumber,
+              let fileNumber = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        return FileStamp(modified: modified, size: size.uint64Value, fileNumber: fileNumber.uint64Value)
     }
 
     static func isPermissionDenied(_ error: Error) -> Bool {
@@ -119,10 +163,12 @@ enum ProfileReader {
 }
 
 /// macOS 的「访问其他 App 的数据」授权。首次读取 Edge 资料时系统会自动询问；
-/// 被拒绝后不会再问，需要清除本应用的记录后重新读取，或在「完全磁盘访问权限」中允许。
+/// 被拒绝后不会再问，需要清除本应用的记录后重新读取，或在
+/// 「隐私与安全性 → 文件与文件夹 → EdgeProfileDock」中打开 Microsoft Edge。
+/// 授权按签名证书记录，用同一证书构建的升级版本会沿用授权。
 enum EdgeDataAccess {
     static let services = ["SystemPolicyAppData", "SystemPolicyAppDataDetailed"]
-    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
 
     /// 只清除本应用在这两项服务中的记录，下次读取时系统会重新弹出授权窗口。
     static func resetDecision(bundleIdentifier: String = WindowDock.managerBundleIdentifier) -> Bool {

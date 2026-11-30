@@ -55,6 +55,16 @@ final class ProfileWindowMonitor: ObservableObject {
             self, selector: #selector(openProfileRequest(_:)), name: WindowDock.openProfileNotification,
             object: nil, suspensionBehavior: .deliverImmediately
         )
+        // 系统在辅助功能授权变化时发出此通知，比定时检查更及时，也省去频繁唤醒。
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(accessibilityChanged(_:)), name: Notification.Name("com.apple.accessibility.api"),
+            object: nil, suspensionBehavior: .deliverImmediately
+        )
+    }
+
+    @objc private func accessibilityChanged(_ notification: Notification) {
+        // 通知可能早于授权状态写入，稍后再读。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.checkAccessibility() }
     }
 
     func configure(_ launchers: [CreatedLauncher]) {
@@ -196,7 +206,8 @@ final class ProfileWindowMonitor: ObservableObject {
             trackers.removeAll()
             snapshots.removeAll()
             reconcile([])
-            setFallbackInterval(2.5)
+            // 授权变化由系统通知和应用回到前台时的检查处理，这里只做低频兜底。
+            setFallbackInterval(15)
             return
         }
 
