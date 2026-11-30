@@ -22,8 +22,12 @@ path = os.path.expanduser("~/Library/Application Support/Microsoft Edge/Local St
 if not os.path.exists(path):
     print("跳过：未找到 Edge 资料状态")
     sys.exit(0)
-with open(path) as f:
-    data = json.load(f)
+try:
+    with open(path) as f:
+        data = json.load(f)
+except PermissionError:
+    print("跳过：测试进程未获准读取 Edge 资料")
+    sys.exit(0)
 cache = data.get("profile", {}).get("info_cache", {})
 assert cache, "未找到资料"
 for key, meta in cache.items():
@@ -44,7 +48,8 @@ for launcher in "$@"; do
         *) exit 1 ;;
     esac
     test -s "$launcher/Contents/Resources/AppIcon.icns"
-    cmp "$STUB" "$launcher/Contents/MacOS/EdgeProfileLauncher"
+    test -x "$launcher/Contents/MacOS/EdgeProfileLauncher"
+    /usr/bin/codesign --verify --strict "$launcher"
 done
 
 echo "==> 冒烟检查通过"

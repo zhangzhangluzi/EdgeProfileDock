@@ -8,6 +8,21 @@ enum UninstallMode {
     case removeEverything
 }
 
+enum UninstallError: LocalizedError {
+    case invalidApp
+    case moveNotConfirmed(String)
+    case restoreFailed([String], Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidApp: return "无法确认当前 EdgeProfileDock 应用的位置。"
+        case .moveNotConfirmed(let name): return "未能将「\(name)」移至废纸篓。"
+        case .restoreFailed(let names, let error):
+            return "\(error.localizedDescription) 以下项目需要从废纸篓恢复：\(names.joined(separator: "、"))。"
+        }
+    }
+}
+
 enum InstallError: LocalizedError {
     case invalidSignature
     case incompatibleSignature
@@ -127,47 +142,64 @@ enum UninstallService {
         }
     }
 
-    static func performUninstall(mode: UninstallMode) throws {
-        let loginItem = SMAppService.mainApp
-        if loginItem.status == .enabled || loginItem.status == .requiresApproval {
-            try loginItem.unregister()
-        }
-        if mode == .removeEverything {
-            try LauncherBuilder.deleteAllOwnedLaunchers()
-        }
-
-        ManifestStore.clearSupportFiles()
-
-        // Clear preferences domain
-        if let bid = Bundle.main.bundleIdentifier {
-            UserDefaults.standard.removePersistentDomain(forName: bid)
-        }
-
-        let appPath = currentAppURL().path
-        let escaped = shellEscape(appPath)
-        let script = """
-        #!/bin/bash
-        sleep 1
-        rm -rf \(escaped)
-        rm -rf "$HOME/Library/Application Support/EdgeProfileDock"
-        rm -f "$HOME/Library/Preferences/\(Bundle.main.bundleIdentifier ?? "com.local.EdgeProfileDock").plist"
-        """
-
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("epd-uninstall-\(UUID().uuidString).sh")
-        try script.write(to: tmp, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.path)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [tmp.path]
-        try process.run()
-
-        DispatchQueue.main.async {
-            NSApp.terminate(nil)
+    static func performUninstall(mode: UninstallMode) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try uninstall(mode: mode) })
+            }
         }
     }
 
-    private static func shellEscape(_ path: String) -> String {
-        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    private static func uninstall(mode: UninstallMode) throws {
+        let app = currentAppURL()
+        guard app.pathExtension == "app", Bundle.main.bundleIdentifier == WindowDock.managerBundleIdentifier else {
+            throw UninstallError.invalidApp
+        }
+        let loginItem = SMAppService.mainApp
+        var items = [app]
+        if mode == .removeEverything {
+            items += ManifestStore.load().map { URL(fileURLWithPath: $0.appPath) }
+        }
+        if FileManager.default.fileExists(atPath: ManifestStore.supportDirectory.path) {
+            items.append(ManifestStore.supportDirectory)
+        }
+        try moveToTrash(items) {
+            if loginItem.status == .enabled || loginItem.status == .requiresApproval {
+                try loginItem.unregister()
+            }
+        }
+        UserDefaults.standard.removePersistentDomain(forName: WindowDock.managerBundleIdentifier)
+    }
+
+    static func moveToTrash(
+        _ items: [URL], using recycle: (URL) throws -> URL = trashItem, then finish: () throws -> Void
+    ) throws {
+        let fm = FileManager.default
+        var moved: [(source: URL, destination: URL)] = []
+        do {
+            for item in items {
+                let destination = try recycle(item)
+                guard !fm.fileExists(atPath: item.path), fm.fileExists(atPath: destination.path) else {
+                    throw UninstallError.moveNotConfirmed(item.lastPathComponent)
+                }
+                moved.append((item, destination))
+            }
+            try finish()
+        } catch {
+            var failed: [String] = []
+            for item in moved.reversed() {
+                do { try fm.moveItem(at: item.destination, to: item.source) }
+                catch { failed.append(item.source.lastPathComponent) }
+            }
+            if !failed.isEmpty { throw UninstallError.restoreFailed(failed, error) }
+            throw error
+        }
+    }
+
+    private static func trashItem(_ url: URL) throws -> URL {
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &destination)
+        guard let destination else { throw UninstallError.moveNotConfirmed(url.lastPathComponent) }
+        return destination as URL
     }
 }

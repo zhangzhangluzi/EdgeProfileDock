@@ -170,13 +170,7 @@ enum LauncherBuilder {
         try plistData.write(to: infoURL, options: .atomic)
         try "APPL????".write(to: contents.appendingPathComponent("PkgInfo"), atomically: true, encoding: .utf8)
 
-        // Avoid Gatekeeper quarantine blocking first launch
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        task.arguments = ["-dr", "com.apple.quarantine", stagedApp.path]
-        if (try? task.run()) != nil {
-            task.waitUntilExit()
-        }
+        try sealBundle(at: stagedApp)
 
         if fm.fileExists(atPath: appURL.path) {
             guard let info = ownedLauncherInfo(at: appURL), belongsToProfile(info, profile: profile) else {
@@ -209,6 +203,25 @@ enum LauncherBuilder {
               info["EPDProfileDirectory"] as? String == launcher.profileDirectory,
               info["CFBundleIdentifier"] as? String == identifier else { return nil }
         return identifier
+    }
+
+    static func sealBundle(at url: URL) throws {
+        // 在图标和 Info.plist 就位后为整个启动器签名。
+        for arguments in [["--force", "--sign", "-"], ["--verify", "--strict"]] {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            task.arguments = arguments + [url.path]
+            let output = Pipe()
+            task.standardOutput = output
+            task.standardError = output
+            try task.run()
+            let details = output.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else {
+                let message = String(decoding: details, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw LauncherBuilderError.writeFailed(message.isEmpty ? "启动器签名验证失败。" : message)
+            }
+        }
     }
 
     static func delete(appPaths: [String]) throws {

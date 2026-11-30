@@ -86,6 +86,34 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertFalse(state.canRetry(at: 100))
     }
 
+    @MainActor
+    func testStartupAccessibilityCheckDoesNotSkipEventRegistration() throws {
+        let suite = "EdgeProfileDockTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "ShowProfileWindowIcons")
+        let monitor = ProfileWindowMonitor(defaults: defaults)
+        monitor.checkAccessibility()
+        XCTAssertFalse(monitor.isObservingEvents)
+
+        monitor.configure([])
+        XCTAssertTrue(monitor.isObservingEvents)
+        monitor.isEnabled = false
+        XCTAssertFalse(monitor.isObservingEvents)
+        monitor.isEnabled = true
+        XCTAssertTrue(monitor.isObservingEvents)
+        monitor.isEnabled = false
+    }
+
+    func testWindowQueryUsesOneDeadlineAcrossOperations() throws {
+        var now: TimeInterval = 0
+        let budget = WindowQueryBudget(deadline: 1.2, now: { now })
+        try budget.call { now += 0.5 }
+        try budget.call { now += 0.5 }
+        try budget.call { now += 0.18 }
+        XCTAssertThrowsError(try budget.call { XCTFail("截止时限后不应再发出 AX 调用") })
+    }
+
     func testOnlyUnambiguousProfileAliasIsAccepted() {
         let profiles = [profile("甲"), profile("乙", directory: "Profile 1")]
         let alias = EdgeWindows.profileMenuAlias(["甲", "别名"], profiles: profiles)
@@ -143,6 +171,58 @@ final class EdgeProfileDockTests: XCTestCase {
         let info = try Data(contentsOf: destination.appendingPathComponent("Contents/Info.plist"))
         let decoded = try XCTUnwrap(PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any])
         XCTAssertEqual(decoded["CFBundleVersion"] as? String, "1")
+    }
+
+    func testLauncherSigningSealsResources() throws {
+        let app = try signedFixture(version: "1", name: "Launcher.app")
+        let resources = app.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: false)
+        let icon = resources.appendingPathComponent("AppIcon.icns")
+        try Data("first icon".utf8).write(to: icon)
+        try LauncherBuilder.sealBundle(at: app)
+
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--strict", app.path]
+        try Data("changed icon".utf8).write(to: icon)
+        verify.standardError = FileHandle.nullDevice
+        try verify.run()
+        verify.waitUntilExit()
+        XCTAssertNotEqual(verify.terminationStatus, 0)
+    }
+
+    func testUninstallWaitsForConfirmedMoveBeforeCleanup() throws {
+        let app = directory.appendingPathComponent("Installed.app")
+        let settings = directory.appendingPathComponent("settings.json")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        try Data().write(to: settings)
+        var didCleanUp = false
+
+        XCTAssertThrowsError(try UninstallService.moveToTrash([app, settings], using: { $0 }) {
+            didCleanUp = true
+        })
+        XCTAssertFalse(didCleanUp)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: app.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: settings.path))
+    }
+
+    func testUninstallRestoresAppIfMovingSettingsFails() throws {
+        let app = directory.appendingPathComponent("Installed.app")
+        let settings = directory.appendingPathComponent("settings.json")
+        let trashApp = directory.appendingPathComponent("Trashed.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        try Data().write(to: settings)
+
+        XCTAssertThrowsError(try UninstallService.moveToTrash([app, settings], using: { url in
+            if url == settings { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.moveItem(at: url, to: trashApp)
+            return trashApp
+        }) {
+            XCTFail("所有项目移走之前不应注销登录项")
+        })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: app.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: settings.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trashApp.path))
     }
 
     func testRealSignedUpgradeWhenFixturesProvided() throws {
@@ -247,21 +327,19 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertEqual(ProfileReader.parseCount - before, 2)
     }
 
-    /// 被拒绝读取后记下，主线程据此不再重试；能读到后清除。
-    func testDeniedReadIsRememberedUntilReadable() throws {
+    func testCachedProfilesAreUnavailableAfterReadPermissionIsRevoked() throws {
         let localState = directory.appendingPathComponent("Local State")
         let json = #"{"profile":{"info_cache":{"Default":{"name":"资料"}}}}"#
         try Data(json.utf8).write(to: localState, options: .atomic)
+        _ = try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: localState.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: localState.path) }
 
         XCTAssertThrowsError(try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)) {
             XCTAssertEqual($0 as? ProfileReaderError, .accessDenied)
         }
-        XCTAssertTrue(ProfileReader.isAccessDenied(.edgeBeta))
-
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: localState.path)
-        _ = try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)
-        XCTAssertFalse(ProfileReader.isAccessDenied(.edgeBeta))
+        let recovered = try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)
+        XCTAssertEqual(recovered.map(\.displayName), ["资料"])
     }
 }

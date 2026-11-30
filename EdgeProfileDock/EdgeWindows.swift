@@ -1,133 +1,184 @@
 import AppKit
 import ApplicationServices
 
-final class EdgeWindows {
-    /// 没有资料按钮的窗口（开发者工具、网页应用等）最多查找这么多次，之后不再遍历其工具栏。
-    static let maxNameLookups = 4
+struct WindowQueryBudget {
+    let deadline: TimeInterval
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    private struct ProfileStateStamp: Equatable {
-        let modified: Date
-        let size: UInt64
-        let fileNumber: UInt64
+    enum Expired: Error { case deadline }
+
+    func call<T>(on element: AXUIElement? = nil, _ operation: () -> T) throws -> T {
+        let remaining = deadline - now()
+        guard remaining >= 0.03 else { throw Expired.deadline }
+        if let element {
+            AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.25)))
+        }
+        return operation()
     }
+}
 
+struct WindowScan {
+    let directories: Set<String>
+    let observesWindowChanges: Bool
+    let needsFollowUp: Bool
+}
+
+final class EdgeWindows: @unchecked Sendable {
     private struct TrackedWindow {
         let element: AXUIElement
         var profileName: String?
-        let observesDestruction: Bool
+        var observesDestruction = false
         var nameLookups = 0
         var onCurrentSpace = true
     }
 
+    private final class ChangeHandler {
+        let notify: () -> Void
+        init(_ notify: @escaping () -> Void) { self.notify = notify }
+    }
+
+    private static let maxNameLookups = 4
+
     let application: NSRunningApplication
-    private(set) var needsFollowUp = false
-    private let browser: EdgeBrowser
-    private let element: AXUIElement
-    private let onChange: () -> Void
+    // 窗口缓存、AX 对象和所有同步 AX 调用都归这个队列。
+    private let queue = DispatchQueue(label: "com.local.EdgeProfileDock.windows", qos: .userInitiated)
+    private lazy var element = AXUIElementCreateApplication(application.processIdentifier)
+    private let changeHandler: ChangeHandler
     private var observer: AXObserver?
     private var observesCreation = false
     private var profiles: [EdgeProfile] = []
     private var windows: [TrackedWindow] = []
-    private var profileStateStamp: ProfileStateStamp?
+    private var lastMapping: [String: [AXUIElement]] = [:]
+    private var needsFollowUp = false
+    private var openingUntil: [String: TimeInterval] = [:]
 
-    var observesWindowChanges: Bool {
-        observesCreation && windows.allSatisfy(\.observesDestruction)
-    }
-
-    init(browser: EdgeBrowser, application: NSRunningApplication, onChange: @escaping () -> Void) {
-        self.browser = browser
+    init(application: NSRunningApplication, onChange: @escaping () -> Void) {
         self.application = application
-        self.onChange = onChange
-        element = AXUIElementCreateApplication(application.processIdentifier)
-        AXUIElementSetMessagingTimeout(element, 0.25)
-        reloadProfiles()
-    }
-
-    private func startObserving() {
-        guard observer == nil else { return }
-
-        var observer: AXObserver?
-        AXObserverCreate(application.processIdentifier, { _, _, _, context in
-            guard let context else { return }
-            Unmanaged<EdgeWindows>.fromOpaque(context).takeUnretainedValue().onChange()
-        }, &observer)
-        if let observer {
-            self.observer = observer
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        }
+        changeHandler = ChangeHandler(onChange)
     }
 
     deinit {
         if let observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            // AX 回调运行在主循环。移除源之前保留回调上下文，避免队列结束时释放它。
+            let handler = changeHandler
+            DispatchQueue.main.async {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+                withExtendedLifetime(handler) {}
+            }
         }
     }
 
-    func reloadProfiles(forceWindowNames: Bool = false) {
-        // 授权被拒绝后不在主线程重试：重新申请授权时，读取会卡到用户在系统弹窗中做出选择。
-        // 授权恢复由后台读取发现（见 ProfileWindowMonitor.recheckDeniedAccess）。
-        guard !ProfileReader.isAccessDenied(browser) else { return }
-        let before = currentProfileStateStamp()
-        guard let loaded = try? ProfileReader.loadProfiles(for: browser) else { return }
-        let after = currentProfileStateStamp()
-        if forceWindowNames || loaded.filter(\.isAvailable) != profiles { updateProfiles(loaded) }
-        profileStateStamp = before == after ? after : nil
+    func scan(profiles: [EdgeProfile]) async -> WindowScan? {
+        let budget = WindowQueryBudget(deadline: ProcessInfo.processInfo.systemUptime + 1.2)
+        return await onQueue {
+            self.updateProfiles(profiles)
+            guard let mapping = try? self.byProfileDirectory(using: budget) else { return nil }
+            return WindowScan(
+                directories: Set(mapping.keys),
+                observesWindowChanges: self.observesCreation && self.windows.allSatisfy(\.observesDestruction),
+                needsFollowUp: self.needsFollowUp
+            )
+        }
     }
 
-    private func currentProfileStateStamp() -> ProfileStateStamp? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: browser.localStateURL.path),
-              let modified = attributes[.modificationDate] as? Date,
-              let size = attributes[.size] as? NSNumber,
-              let fileNumber = attributes[.systemFileNumber] as? NSNumber else { return nil }
-        return ProfileStateStamp(modified: modified, size: size.uint64Value, fileNumber: fileNumber.uint64Value)
+    func open(
+        _ directory: String, profiles: [EdgeProfile], existingOnly: Bool, deadline: TimeInterval
+    ) async -> WindowDock.OpenResult {
+        await onQueue {
+            self.updateProfiles(profiles)
+            let budget = WindowQueryBudget(deadline: deadline)
+            return (try? self.open(directory, existingOnly: existingOnly, using: budget)) ?? .unavailable
+        }
     }
 
-    func updateProfiles(_ profiles: [EdgeProfile]) {
-        self.profiles = profiles.filter(\.isAvailable)
-        // 不在当前桌面空间的窗口无法重新识别，保留原资料名，回到可见时再更新。
+    private func onQueue<T>(_ operation: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: operation()) }
+        }
+    }
+
+    private func updateProfiles(_ profiles: [EdgeProfile]) {
+        let available = profiles.filter(\.isAvailable)
+        guard available != self.profiles else { return }
+        self.profiles = available
+        lastMapping.removeAll()
+        // 不在当前桌面空间的窗口暂时保留已识别的资料名。
         for index in windows.indices where windows[index].onCurrentSpace {
             windows[index].profileName = nil
             windows[index].nameLookups = 0
         }
     }
 
-    func byProfileDirectory() -> [String: [AXUIElement]]? {
-        if let current = currentProfileStateStamp(), current != profileStateStamp {
-            reloadProfiles()
+    private func startObserving(using budget: WindowQueryBudget) throws {
+        guard observer == nil else { return }
+
+        var observer: AXObserver?
+        let result = try budget.call {
+            AXObserverCreate(application.processIdentifier, { _, _, _, context in
+                guard let context else { return }
+                Unmanaged<ChangeHandler>.fromOpaque(context).takeUnretainedValue().notify()
+            }, &observer)
         }
-        startObserving()
+        if result == .success, let observer {
+            self.observer = observer
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+    }
+
+    private func byProfileDirectory(using budget: WindowQueryBudget) throws -> [String: [AXUIElement]]? {
+        try startObserving(using: budget)
         if !observesCreation {
-            observesCreation = observe(kAXWindowCreatedNotification, on: element)
+            observesCreation = try observe(kAXWindowCreatedNotification, on: element, using: budget)
         }
-        guard let live: [AXUIElement] = attribute(element, kAXWindowsAttribute) else { return nil }
+        guard let live: [AXUIElement] = try attribute(element, kAXWindowsAttribute, using: budget) else { return nil }
         needsFollowUp = false
-        let visible = live.compactMap { window -> TrackedWindow? in
-            guard let subrole: String = attribute(window, kAXSubroleAttribute) else {
-                needsFollowUp = true
-                return nil
+        var visible: [TrackedWindow] = []
+        var enumerated = false
+        defer {
+            if !enumerated {
+                // 超时的扫描不发布部分结果，但保留已识别窗口供下一轮继续。
+                windows = visible + windows.filter { previous in
+                    !visible.contains { CFEqual($0.element, previous.element) }
+                }
             }
-            guard subrole == kAXStandardWindowSubrole else { return nil }
-            let previous = windows.first { CFEqual($0.element, window) }
-            var lookups = previous?.nameLookups ?? 0
-            var name = previous?.profileName
-            if name == nil && lookups < Self.maxNameLookups {
-                name = profileName(in: window)
-                lookups += 1
-            }
-            return TrackedWindow(
-                element: window,
-                profileName: name,
-                observesDestruction: previous?.observesDestruction == true ||
-                    observe(kAXUIElementDestroyedNotification, on: window),
-                nameLookups: lookups
-            )
         }
-        windows = visible + offSpaceWindows(excluding: live, visibleCount: visible.count)
+        for element in live {
+            let previous = windows.first { CFEqual($0.element, element) }
+            if previous == nil {
+                guard let subrole: String = try attribute(element, kAXSubroleAttribute, using: budget) else {
+                    needsFollowUp = true
+                    continue
+                }
+                guard subrole == kAXStandardWindowSubrole else { continue }
+            }
+            var window = previous ?? TrackedWindow(element: element)
+            window.onCurrentSpace = true
+            // 单个窗口异常时，重试仍消耗它的查找次数，其他窗口可以在后续扫描中得到处理。
+            if window.profileName == nil && window.nameLookups < Self.maxNameLookups {
+                window.nameLookups += 1
+                do {
+                    window.profileName = try profileName(in: element, using: budget)
+                } catch {
+                    visible.append(window)
+                    throw error
+                }
+            }
+            if !window.observesDestruction {
+                visible.append(window)
+                visible[visible.count - 1].observesDestruction = try observe(
+                    kAXUIElementDestroyedNotification, on: element, using: budget
+                )
+            } else {
+                visible.append(window)
+            }
+        }
+        windows = try visible + offSpaceWindows(excluding: live, visibleCount: visible.count, using: budget)
+        enumerated = true
 
         let profilesByName = Dictionary(grouping: profiles, by: \.displayName)
         var directories = profilesByName.compactMapValues { $0.count == 1 ? $0.first?.directory : nil }
         if windows.contains(where: { $0.profileName.map { profilesByName[$0] == nil } ?? false }),
-           let alias = Self.profileMenuAlias(profileMenuItems().map(\.name), profiles: profiles) {
+           let alias = Self.profileMenuAlias(try profileMenuItems(using: budget).map(\.name), profiles: profiles) {
             directories[alias.name] = alias.directory
         }
         var result: [String: [AXUIElement]] = [:]
@@ -135,38 +186,41 @@ final class EdgeWindows {
             let window = windows[index]
             if let directory = window.profileName.flatMap({ directories[$0] }) {
                 result[directory, default: []].append(window.element)
+                openingUntil.removeValue(forKey: directory)
             } else {
                 if window.nameLookups < Self.maxNameLookups { needsFollowUp = true }
                 windows[index].profileName = nil
             }
         }
+        lastMapping = result
         return result
     }
 
-    /// 辅助功能只列出当前桌面空间的窗口。切到其他空间或全屏应用时，Edge 的窗口仍在，
-    /// 只是暂时看不到。已识别过资料、尚未关闭的窗口继续保留，避免资料图标随空间切换反复退出和启动。
-    private func offSpaceWindows(excluding live: [AXUIElement], visibleCount: Int) -> [TrackedWindow] {
+    /// 跨桌面时保留已识别、尚未关闭的窗口。以窗口服务器的普通窗口总数为上限。
+    private func offSpaceWindows(
+        excluding live: [AXUIElement], visibleCount: Int, using budget: WindowQueryBudget
+    ) throws -> [TrackedWindow] {
         let candidates = windows.filter { tracked in
-            tracked.profileName != nil
-                && !live.contains { CFEqual($0, tracked.element) }
-                && isAlive(tracked.element)
+            tracked.profileName != nil && !live.contains { CFEqual($0, tracked.element) }
         }
         guard !candidates.isEmpty else { return [] }
-        // 以窗口服务器中 Edge 的普通窗口总数为上限，防止已关闭的窗口被继续算作存在。
-        let budget = max(0, Self.normalWindowCount(pid: application.processIdentifier) - visibleCount)
-        return candidates.prefix(budget).map { window in
-            var window = window
-            window.onCurrentSpace = false
-            return window
+        let capacity = try budget.call { max(0, Self.normalWindowCount(pid: application.processIdentifier) - visibleCount) }
+        var remaining: [TrackedWindow] = []
+        for var window in candidates {
+            if remaining.count == capacity { break }
+            var value: CFTypeRef?
+            let alive = try budget.call(on: window.element) {
+                AXUIElementCopyAttributeValue(window.element, kAXRoleAttribute as CFString, &value) != .invalidUIElement
+            }
+            if alive {
+                window.onCurrentSpace = false
+                remaining.append(window)
+            }
         }
+        return remaining
     }
 
-    private func isAlive(_ window: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &value) != .invalidUIElement
-    }
-
-    /// 所有桌面空间中该进程的普通窗口数（排除菜单、提示框等小窗口）。读取窗口位置和大小不需要屏幕录制权限。
+    /// 排除菜单、提示框等小窗口。读取窗口位置和大小不需要屏幕录制权限。
     static func normalWindowCount(pid: pid_t) -> Int {
         guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return 0 }
@@ -178,22 +232,49 @@ final class EdgeWindows {
         }.count
     }
 
-    @discardableResult
-    func focus(_ window: AXUIElement) -> Bool {
-        if (attribute(window, kAXMinimizedAttribute) as Bool?) == true {
-            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    private func open(
+        _ directory: String, existingOnly: Bool, using budget: WindowQueryBudget
+    ) throws -> WindowDock.OpenResult {
+        guard profiles.contains(where: { $0.directory == directory }) else { return .unavailable }
+        if let target = lastMapping[directory]?.first, try focus(target, using: budget) {
+            return .handled
         }
-        guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else { return false }
-        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        if AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success {
-            return application.isActive || application.activate()
+        guard let mapping = try byProfileDirectory(using: budget) else { return .unavailable }
+        if let target = mapping[directory]?.first {
+            return try focus(target, using: budget) ? .handled : .unavailable
         }
-        return true
+        guard !existingOnly else { return .unavailable }
+        let now = ProcessInfo.processInfo.systemUptime
+        openingUntil = openingUntil.filter { $0.value > now }
+        if openingUntil[directory] != nil { return .handled }
+        guard !needsFollowUp,
+              let result = try openFromProfileMenu(directory, using: budget),
+              result == .success || result == .cannotComplete else { return .unavailable }
+        // Edge 可能已接到开窗动作，即便 AX 返回超时也防止连续点击创建重复窗口。
+        openingUntil[directory] = now + 8
+        return .handled
     }
 
-    func openFromProfileMenu(_ directory: String) -> AXError? {
+    private func focus(_ window: AXUIElement, using budget: WindowQueryBudget) throws -> Bool {
+        if (try attribute(window, kAXMinimizedAttribute, using: budget) as Bool?) == true {
+            _ = try budget.call(on: window) {
+                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+        }
+        let raised = try budget.call(on: window) { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
+        guard raised == .success else { return false }
+        _ = try? budget.call(on: window) {
+            AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        let frontmost = try? budget.call(on: element) {
+            AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        return frontmost == .success || application.isActive || (try? budget.call { application.activate() }) == true
+    }
+
+    private func openFromProfileMenu(_ directory: String, using budget: WindowQueryBudget) throws -> AXError? {
         guard let profile = profiles.first(where: { $0.directory == directory }) else { return nil }
-        let items = profileMenuItems()
+        let items = try profileMenuItems(using: budget)
         let names = items.map(\.name)
         let expected = Set(profiles.map(\.displayName))
         let actual = Set(names)
@@ -202,33 +283,37 @@ final class EdgeWindows {
         guard actual == expected || alias != nil else { return nil }
         let title = alias.flatMap { $0.directory == directory ? $0.name : nil } ?? profile.displayName
         guard let item = items.first(where: { $0.name == title }),
-              (attribute(item.element, kAXEnabledAttribute) as Bool?) == true else { return nil }
-        return AXUIElementPerformAction(item.element, kAXPressAction as CFString)
+              (try attribute(item.element, kAXEnabledAttribute, using: budget) as Bool?) == true else { return nil }
+        return try budget.call(on: item.element) {
+            AXUIElementPerformAction(item.element, kAXPressAction as CFString)
+        }
     }
 
-    private func observe(_ notification: String, on element: AXUIElement) -> Bool {
+    private func observe(_ notification: String, on element: AXUIElement, using budget: WindowQueryBudget) throws -> Bool {
         guard let observer else { return false }
-        let result = AXObserverAddNotification(
-            observer, element, notification as CFString, Unmanaged.passUnretained(self).toOpaque()
-        )
+        let result = try budget.call(on: element) {
+            AXObserverAddNotification(
+                observer, element, notification as CFString, Unmanaged.passUnretained(changeHandler).toOpaque()
+            )
+        }
         return result == .success || result == .notificationAlreadyRegistered
     }
 
-    private func attribute<T>(_ element: AXUIElement, _ key: String) -> T? {
+    private func attribute<T>(_ element: AXUIElement, _ key: String, using budget: WindowQueryBudget) throws -> T? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
-        return value as? T
+        let result = try budget.call(on: element) { AXUIElementCopyAttributeValue(element, key as CFString, &value) }
+        return result == .success ? value as? T : nil
     }
 
-    private func children(of element: AXUIElement) -> [AXUIElement] {
-        attribute(element, kAXChildrenAttribute) ?? []
+    private func children(of element: AXUIElement, using budget: WindowQueryBudget) throws -> [AXUIElement] {
+        try attribute(element, kAXChildrenAttribute, using: budget) ?? []
     }
 
-    private func profileName(in window: AXUIElement) -> String? {
-        let names = Set(toolbars(in: window).flatMap { toolbar in
-            children(of: toolbar).compactMap { button -> String? in
-                guard (attribute(button, kAXRoleAttribute) as String?) == kAXButtonRole,
-                      let label: String = attribute(button, kAXTitleAttribute) else { return nil }
+    private func profileName(in window: AXUIElement, using budget: WindowQueryBudget) throws -> String? {
+        let names = Set(try toolbars(in: window, using: budget).flatMap { toolbar in
+            try children(of: toolbar, using: budget).compactMap { button -> String? in
+                guard (try attribute(button, kAXRoleAttribute, using: budget) as String?) == kAXButtonRole,
+                      let label: String = try attribute(button, kAXTitleAttribute, using: budget) else { return nil }
                 for suffix in [" 个人资料", " 個人資料", " 設定檔", ", profile", " profile"] {
                     if let range = label.range(of: suffix, options: [.anchored, .backwards, .caseInsensitive]) {
                         let name = label[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
@@ -241,26 +326,27 @@ final class EdgeWindows {
         return names.count == 1 ? names.first : nil
     }
 
-    private func toolbars(in element: AXUIElement, depth: Int = 0) -> [AXUIElement] {
+    private func toolbars(in element: AXUIElement, depth: Int = 0, using budget: WindowQueryBudget) throws -> [AXUIElement] {
         guard depth <= 10 else { return [] }
-        let role: String? = attribute(element, kAXRoleAttribute)
+        let role: String? = try attribute(element, kAXRoleAttribute, using: budget)
         if role == kAXToolbarRole { return [element] }
         guard depth == 0 || role == kAXGroupRole else { return [] }
-        return children(of: element).flatMap { toolbars(in: $0, depth: depth + 1) }
+        return try children(of: element, using: budget).flatMap { try toolbars(in: $0, depth: depth + 1, using: budget) }
     }
 
-    private func profileMenuItems() -> [(name: String, element: AXUIElement)] {
-        guard let menuBar: AXUIElement = attribute(element, kAXMenuBarAttribute),
-              let item = children(of: menuBar).first(where: {
-                  ["个人资料", "個人資料", "設定檔", "Profiles"].contains(attribute($0, kAXTitleAttribute) ?? "")
+    private func profileMenuItems(using budget: WindowQueryBudget) throws -> [(name: String, element: AXUIElement)] {
+        guard let menuBar: AXUIElement = try attribute(element, kAXMenuBarAttribute, using: budget),
+              let item = try children(of: menuBar, using: budget).first(where: {
+                  let title: String? = try attribute($0, kAXTitleAttribute, using: budget)
+                  return ["个人资料", "個人資料", "設定檔", "Profiles"].contains(title ?? "")
               }),
-              let menu = children(of: item).first else { return [] }
+              let menu = try children(of: item, using: budget).first else { return [] }
 
         var profiles: [(name: String, element: AXUIElement)] = []
         // 第一个分隔符以上是资料，以下是管理命令。
-        for item in children(of: menu) {
-            guard (attribute(item, kAXRoleAttribute) as String?) == kAXMenuItemRole,
-                  let name: String = attribute(item, kAXTitleAttribute), !name.isEmpty else { break }
+        for item in try children(of: menu, using: budget) {
+            guard (try attribute(item, kAXRoleAttribute, using: budget) as String?) == kAXMenuItemRole,
+                  let name: String = try attribute(item, kAXTitleAttribute, using: budget), !name.isEmpty else { break }
             profiles.append((name, item))
         }
         return profiles

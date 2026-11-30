@@ -24,6 +24,14 @@ enum ProfileArtwork {
         return cache
     }()
 
+    static func preview(for profile: EdgeProfile) async -> NSImage? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: portrait(for: profile, pixels: 68))
+            }
+        }
+    }
+
     /// 资料列表每次刷新都会请求头像，按文件和修改时间缓存解码结果。
     static func portrait(for profile: EdgeProfile, pixels: Int) -> NSImage? {
         guard let url = profile.avatarURL else { return nil }

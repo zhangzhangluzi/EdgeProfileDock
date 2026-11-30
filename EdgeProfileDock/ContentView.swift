@@ -275,17 +275,21 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         avatar.layer?.cornerRadius = 16
         avatar.layer?.masksToBounds = true
         avatar.layer?.backgroundColor = ProfileArtwork.color(for: profile).cgColor
-        avatar.image = ProfileArtwork.portrait(for: profile, pixels: 68)
         avatar.setAccessibilityElement(false)
-        if avatar.image == nil {
-            let initial = NSTextField(labelWithString: ProfileArtwork.initial(for: profile))
-            initial.font = .systemFont(ofSize: 14, weight: .semibold)
-            initial.textColor = .white
-            initial.setAccessibilityElement(false)
-            initial.translatesAutoresizingMaskIntoConstraints = false
-            avatar.addSubview(initial)
-            NSLayoutConstraint.activate([initial.centerXAnchor.constraint(equalTo: avatar.centerXAnchor),
-                                         initial.centerYAnchor.constraint(equalTo: avatar.centerYAnchor)])
+        let initial = NSTextField(labelWithString: ProfileArtwork.initial(for: profile))
+        initial.font = .systemFont(ofSize: 14, weight: .semibold)
+        initial.textColor = .white
+        initial.setAccessibilityElement(false)
+        initial.translatesAutoresizingMaskIntoConstraints = false
+        avatar.addSubview(initial)
+        NSLayoutConstraint.activate([initial.centerXAnchor.constraint(equalTo: avatar.centerXAnchor),
+                                     initial.centerYAnchor.constraint(equalTo: avatar.centerYAnchor)])
+        if profile.avatarURL != nil {
+            Task { [weak avatar, weak initial] in
+                guard let image = await ProfileArtwork.preview(for: profile) else { return }
+                avatar?.image = image
+                initial?.isHidden = true
+            }
         }
         return avatar
     }
@@ -382,8 +386,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     @objc private func selectBrowser() {
         let index = browserPicker.selectedSegment
         guard browsers.indices.contains(index), model.selectedBrowser != browsers[index] else { return }
-        model.selectedBrowser = browsers[index]
-        model.refreshProfiles()
+        model.selectBrowser(browsers[index])
     }
 
     @objc private func toggleProfile(_ sender: NSButton) {
@@ -417,7 +420,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc private func showUninstall() {
-        confirm("卸载 EdgeProfileDock", message: "Edge 的资料和浏览数据会保留。",
+        confirm("卸载 EdgeProfileDock", message: "应用将移至废纸篓。Edge 的资料和浏览数据会保留。",
                 buttons: ["卸载工具并保留启动器", "卸载工具和启动器", "取消"]) { [model] response in
             switch response {
             case 0: model.uninstall(mode: .keepLaunchers)

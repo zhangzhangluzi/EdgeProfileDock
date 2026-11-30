@@ -1,7 +1,7 @@
 import Foundation
 
 enum ManifestStore {
-    private static var supportDirectory: URL {
+    static var supportDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/EdgeProfileDock")
     }
@@ -35,13 +35,6 @@ enum ManifestStore {
         var items = load()
         items.removeAll { appPaths.contains($0.appPath) }
         try save(items)
-    }
-
-    static func clearSupportFiles() {
-        let fm = FileManager.default
-        try? fm.removeItem(at: supportDirectory)
-        let defaults = UserDefaults.standard
-        defaults.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.local.EdgeProfileDock")
     }
 
     private static func loadRaw() -> [CreatedLauncher] {

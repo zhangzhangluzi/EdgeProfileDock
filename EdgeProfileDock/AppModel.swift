@@ -29,7 +29,7 @@ struct AppearanceSettings: Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     let windowMonitor = ProfileWindowMonitor()
-    @Published var selectedBrowser: EdgeBrowser = .edge
+    @Published private(set) var selectedBrowser: EdgeBrowser = .edge
     @Published var availableBrowsers: [EdgeBrowser] = []
     @Published var profiles: [EdgeProfile] = []
     @Published var selectedProfileIDs: Set<String> = []
@@ -48,6 +48,15 @@ final class AppModel: ObservableObject {
     private var dataAccessCheckRunning = false
     private var profileLoadToken = 0
     private var hintAllowPrompt = false
+    private var isRequestingDataAccess = false
+    private var isUninstalling = false
+
+    init() {
+        windowMonitor.onProfilesChanged = { [weak self] browser, result in
+            guard let self, self.selectedBrowser == browser, !self.isLoadingProfiles else { return }
+            self.applyProfiles(result)
+        }
+    }
 
     func bootstrap() {
         guard !didBootstrap else {
@@ -55,10 +64,9 @@ final class AppModel: ObservableObject {
             return
         }
         didBootstrap = true
-        // 首次读取 Edge 资料可能触发系统授权窗口，读取会等待数秒。
-        // 先在后台完成这次读取，再启动窗口监听，避免监听在主线程读取时卡住界面。
         refreshBrowsers()
-        refreshProfiles { [weak self] in self?.refreshCreated() }
+        refreshCreated()
+        refreshProfiles()
     }
 
     func refreshLoginItemStatus() {
@@ -118,7 +126,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshProfiles(then completion: (() -> Void)? = nil) {
+    func selectBrowser(_ browser: EdgeBrowser) {
+        if selectedBrowser != browser {
+            selectedBrowser = browser
+            profiles = []
+            selectedProfileIDs.removeAll()
+            hintAllowPrompt = false
+            setNeedsDataAccess(false)
+            if let cached = windowMonitor.cachedProfiles(for: browser) { applyProfiles(cached) }
+        }
+        refreshProfiles()
+    }
+
+    func refreshProfiles() {
+        guard !isRequestingDataAccess else { return }
         errorMessage = nil
         statusMessage = nil
         guard BrowserDetector.isInstalled(selectedBrowser) else {
@@ -126,44 +147,35 @@ final class AppModel: ObservableObject {
             isLoadingProfiles = false
             profiles = []
             selectedProfileIDs.removeAll()
+            setNeedsDataAccess(false)
             errorMessage = "未安装 \(selectedBrowser.displayName)。"
-            completion?()
             return
         }
         let browser = selectedBrowser
         profileLoadToken += 1
         let token = profileLoadToken
         isLoadingProfiles = true
-        Task { [weak self] in
-            let result = await Self.loadInBackground(browser)
-            guard let self else { return }
-            // 读取期间切换了浏览器或再次刷新时，只采用最新一次的结果。
-            if token == self.profileLoadToken {
-                self.isLoadingProfiles = false
-                self.applyProfiles(result, for: browser)
-            }
-            completion?()
+        windowMonitor.loadProfiles(for: browser) { [weak self] result in
+            guard let self, token == self.profileLoadToken, self.selectedBrowser == browser else { return }
+            self.isLoadingProfiles = false
+            self.applyProfiles(result)
         }
     }
 
-    nonisolated private static func loadInBackground(_ browser: EdgeBrowser) async -> Result<[EdgeProfile], Error> {
-        await Task.detached(priority: .userInitiated) {
-            Result { try ProfileReader.loadProfiles(for: browser) }
-        }.value
-    }
-
-    private func applyProfiles(_ result: Result<[EdgeProfile], Error>, for browser: EdgeBrowser) {
+    private func applyProfiles(_ result: ProfileWindowMonitor.ProfileResult) {
         switch result {
         case .success(let loaded):
+            let wasDenied = needsDataAccess
             hintAllowPrompt = false
             profiles = loaded
             selectedProfileIDs.formIntersection(profiles.filter(\.isAvailable).map(\.id))
-            windowMonitor.updateProfiles(profiles, for: browser)
             setNeedsDataAccess(false)
+            errorMessage = nil
+            if wasDenied { statusMessage = "已获得授权，资料已刷新。" }
         case .failure(let error):
             profiles = []
             selectedProfileIDs.removeAll()
-            if case ProfileReaderError.accessDenied = error {
+            if error == .accessDenied {
                 // 管理窗中有专门的授权提示，这里不再重复显示错误。
                 setNeedsDataAccess(true)
                 if hintAllowPrompt { statusMessage = "请在系统弹出的窗口中点击「允许」。" }
@@ -176,15 +188,23 @@ final class AppModel: ObservableObject {
 
     /// 清除本应用的数据访问记录并重新读取，系统会再次弹出授权窗口。
     func requestDataAccess() {
+        guard !isRequestingDataAccess else { return }
         errorMessage = nil
         statusMessage = nil
-        guard EdgeDataAccess.resetDecision() else {
-            errorMessage = "无法重新申请授权。请点击「打开文件与文件夹设置…」，在 EdgeProfileDock 下打开 Microsoft Edge。"
-            return
-        }
+        isRequestingDataAccess = true
         stopDataAccessChecks()
-        hintAllowPrompt = true
-        refreshProfiles()
+        windowMonitor.suspendProfileReads()
+        Task { [weak self] in
+            let reset = await EdgeDataAccess.resetDecisionInBackground()
+            guard let self else { return }
+            self.isRequestingDataAccess = false
+            self.windowMonitor.resumeProfileReads()
+            self.hintAllowPrompt = reset
+            self.refreshProfiles()
+            if !reset {
+                self.errorMessage = "无法重新申请授权。请点击「打开文件与文件夹设置…」，在 EdgeProfileDock 下打开 Microsoft Edge。"
+            }
+        }
     }
 
     func openDataAccessSettings() { EdgeDataAccess.openSettings() }
@@ -206,19 +226,16 @@ final class AppModel: ObservableObject {
     }
 
     private func checkDataAccess() {
-        guard !dataAccessCheckRunning else { return }
+        guard !dataAccessCheckRunning, !isRequestingDataAccess else { return }
         dataAccessCheckRunning = true
         let browser = selectedBrowser
-        Task { [weak self] in
-            let readable = (try? await Self.loadInBackground(browser).get()) != nil
+        windowMonitor.loadProfiles(for: browser) { [weak self] result in
             guard let self else { return }
             self.dataAccessCheckRunning = false
-            guard self.dataAccessTimer != nil else { return }
+            guard self.dataAccessTimer != nil, self.selectedBrowser == browser else { return }
             self.dataAccessChecksLeft -= 1
-            if readable {
-                self.stopDataAccessChecks()
-                self.refresh()
-                self.statusMessage = "已获得授权，资料已刷新。"
+            if case .success = result {
+                self.applyProfiles(result)
             } else if self.dataAccessChecksLeft <= 0 {
                 self.stopDataAccessChecks()
             }
@@ -228,6 +245,7 @@ final class AppModel: ObservableObject {
     private func stopDataAccessChecks() {
         dataAccessTimer?.invalidate()
         dataAccessTimer = nil
+        dataAccessCheckRunning = false
     }
 
     func refreshCreated() {
@@ -311,10 +329,16 @@ final class AppModel: ObservableObject {
     }
 
     func uninstall(mode: UninstallMode) {
-        do {
-            try UninstallService.performUninstall(mode: mode)
-        } catch {
-            errorMessage = "卸载失败：\(error.localizedDescription)"
+        guard !isUninstalling else { return }
+        isUninstalling = true
+        Task {
+            do {
+                try await UninstallService.performUninstall(mode: mode)
+                NSApp.terminate(nil)
+            } catch {
+                isUninstalling = false
+                errorMessage = "卸载失败：\(error.localizedDescription)"
+            }
         }
     }
 }

@@ -34,8 +34,9 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.windowMonitor.onNeedsAttention = { [weak self] in
+        model.windowMonitor.onNeedsAttention = { [weak self] browser in
             guard let self else { return }
+            if self.model.availableBrowsers.contains(browser) { self.model.selectBrowser(browser) }
             self.showManager()
             // 启动器已把前台让给浏览器，管理窗不一定能取得前台，至少显示在最前。
             self.managerWindow?.orderFrontRegardless()
