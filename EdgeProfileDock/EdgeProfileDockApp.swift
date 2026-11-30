@@ -21,6 +21,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var statusItem: NSStatusItem?
     private var managerWindow: NSWindow?
     private var appearanceObservation: AnyCancellable?
+    private var showsInDock = false
 
     static func main() {
         let application = NSApplication.shared
@@ -55,31 +56,17 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
-
-        let policy: NSApplication.ActivationPolicy = appearance.showInDock ? .regular : .accessory
-        guard NSApp.activationPolicy() != policy else { return }
-        let wasActive = NSApp.isActive
-        NSApp.setActivationPolicy(policy)
-        logger.info("显示方式：程序坞 \(appearance.showInDock, privacy: .public)，菜单栏 \(appearance.showInMenuBar, privacy: .public)，切换时在前台 \(wasActive, privacy: .public)")
-        guard policy == .accessory, let window = managerWindow, window.isVisible else { return }
-        if wasActive {
-            // 应用仍在前台时，程序坞要等它失去前台才移除图标（之前要关掉管理窗才消失）。
-            // 先短暂让出前台，等程序坞移除图标后再把管理窗带回来。
-            NSApp.deactivate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                Self.bringBack(window)
-            }
-        } else {
-            DispatchQueue.main.async { Self.bringBack(window) }
-        }
+        // model.$appearance 在赋值前发出，这里要用传入的新值。
+        showsInDock = appearance.showInDock
+        updateDockIcon()
     }
 
-    /// 后台应用不一定能重新取得前台，至少保证管理窗显示在最前。
-    private static func bringBack(_ window: NSWindow) {
-        guard window.isVisible else { return }
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        if !NSApp.isActive { window.orderFrontRegardless() }
+    /// 与 Codex T3 Sync 相同：不在程序坞显示时，管理窗打开期间仍保留程序坞图标，关闭管理窗后移除。
+    private func updateDockIcon() {
+        let policy: NSApplication.ActivationPolicy = showsInDock || managerWindow != nil ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        NSApp.setActivationPolicy(policy)
+        logger.info("程序坞图标：\(policy == .regular ? "显示" : "隐藏", privacy: .public)")
     }
 
     private func makeStatusItem() -> NSStatusItem {
@@ -172,9 +159,11 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === managerWindow else { return }
         managerWindow = nil
-        DispatchQueue.main.async {
+        // 等 AppKit 关完窗口再离开程序坞。
+        DispatchQueue.main.async { [weak self] in
             window.contentViewController = nil
             window.contentView = nil
+            self?.updateDockIcon()
         }
     }
 
@@ -198,6 +187,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
             window.setContentSize(NSSize(width: 620, height: 760))
             window.center()
             managerWindow = window
+            updateDockIcon()
         }
 
         model.windowMonitor.checkAccessibility()

@@ -3,19 +3,14 @@ import Combine
 import Foundation
 import ServiceManagement
 
-/// 主程序在程序坞和菜单栏的显示方式。两者至少保留一个，否则应用没有入口。
+/// 主程序在程序坞和菜单栏的显示方式。两项各自独立，可以都关掉（与 Codex T3 Sync 一致）：
+/// 都关掉时，从访达再次打开应用即可回到管理窗。
 struct AppearanceSettings: Equatable {
     static let dockKey = "ShowInDock"
     static let menuBarKey = "ShowInMenuBar"
 
-    private(set) var showInDock: Bool
-    private(set) var showInMenuBar: Bool
-
-    init(showInDock: Bool, showInMenuBar: Bool) {
-        self.showInDock = showInDock
-        // 损坏或手动改写的偏好设置也不能让两个入口同时消失。
-        self.showInMenuBar = showInMenuBar || !showInDock
-    }
+    var showInDock: Bool
+    var showInMenuBar: Bool
 
     /// 默认与旧版一致：只在菜单栏显示。
     static func load(from defaults: UserDefaults = .standard) -> AppearanceSettings {
@@ -28,15 +23,6 @@ struct AppearanceSettings: Equatable {
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(showInDock, forKey: Self.dockKey)
         defaults.set(showInMenuBar, forKey: Self.menuBarKey)
-    }
-
-    /// 关掉最后一个入口时，自动打开另一个。
-    func settingDock(_ visible: Bool) -> AppearanceSettings {
-        AppearanceSettings(showInDock: visible, showInMenuBar: visible ? showInMenuBar : true)
-    }
-
-    func settingMenuBar(_ visible: Bool) -> AppearanceSettings {
-        AppearanceSettings(showInDock: visible ? showInDock : true, showInMenuBar: visible)
     }
 }
 
@@ -100,18 +86,20 @@ final class AppModel: ObservableObject {
     }
 
     func setShowInDock(_ visible: Bool) {
-        let updated = appearance.settingDock(visible)
-        apply(updated, autoEnabled: !visible && !appearance.showInMenuBar ? "菜单栏" : nil)
+        var updated = appearance
+        updated.showInDock = visible
+        apply(updated)
     }
 
     func setShowInMenuBar(_ visible: Bool) {
-        let updated = appearance.settingMenuBar(visible)
-        apply(updated, autoEnabled: !visible && !appearance.showInDock ? "程序坞" : nil)
+        var updated = appearance
+        updated.showInMenuBar = visible
+        apply(updated)
     }
 
-    private func apply(_ updated: AppearanceSettings, autoEnabled place: String?) {
+    private func apply(_ updated: AppearanceSettings) {
         errorMessage = nil
-        statusMessage = place.map { "至少保留一个入口，已改为在\($0)显示。" }
+        statusMessage = nil
         guard updated != appearance else { return }
         updated.save()
         appearance = updated

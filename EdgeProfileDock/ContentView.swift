@@ -87,7 +87,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
             checkbox.action = action
             checkbox.setAccessibilityLabel(checkbox.title)
         }
-        dockCheckbox.toolTip = "在程序坞显示 EdgeProfileDock 的图标，点击可打开管理窗口"
+        dockCheckbox.toolTip = "关闭窗口后仍在程序坞显示图标；不勾选时，只在管理窗打开期间显示"
         menuBarCheckbox.toolTip = "在菜单栏显示图标，可打开管理窗口、暂停监听或退出"
         return group("应用显示", [stack(.vertical, spacing: 6, [dockCheckbox, menuBarCheckbox, loginCheckbox], fillWidth: false)])
     }
@@ -161,7 +161,8 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         headerDescription.stringValue = switch (appearance.showInDock, appearance.showInMenuBar) {
         case (true, true): "关闭窗口后，可从程序坞或菜单栏重新打开。"
         case (true, false): "关闭窗口后，可从程序坞重新打开。"
-        default: "关闭窗口后，可从菜单栏重新打开。"
+        case (false, true): "关闭窗口后，可从菜单栏重新打开。"
+        case (false, false): "关闭窗口后，可从访达重新打开 EdgeProfileDock。"
         }
         loginCheckbox.title = model.loginItemStatus == .requiresApproval ? "登录启动待允许" : "登录时启动"
         loginCheckbox.state = model.loginItemStatus == .enabled || model.loginItemStatus == .requiresApproval ? .on : .off

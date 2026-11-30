@@ -193,23 +193,22 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertFalse(settings.showInDock)
         XCTAssertTrue(settings.showInMenuBar)
 
-        settings.settingDock(true).save(to: defaults)
+        AppearanceSettings(showInDock: true, showInMenuBar: true).save(to: defaults)
         XCTAssertEqual(AppearanceSettings.load(from: defaults), AppearanceSettings(showInDock: true, showInMenuBar: true))
     }
 
-    func testAppearanceNeverHidesBothEntries() throws {
-        let menuOnly = AppearanceSettings(showInDock: false, showInMenuBar: true)
-        XCTAssertEqual(menuOnly.settingMenuBar(false), AppearanceSettings(showInDock: true, showInMenuBar: false))
+    func testAppearanceTogglesAreIndependentAndMayBothBeOff() throws {
+        let suite = "EdgeProfileDockTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hidden = AppearanceSettings(showInDock: false, showInMenuBar: false)
+        hidden.save(to: defaults)
+        XCTAssertEqual(AppearanceSettings.load(from: defaults), hidden)
 
         let dockOnly = AppearanceSettings(showInDock: true, showInMenuBar: false)
-        XCTAssertEqual(dockOnly.settingDock(false), AppearanceSettings(showInDock: false, showInMenuBar: true))
-
-        let both = AppearanceSettings(showInDock: true, showInMenuBar: true)
-        XCTAssertEqual(both.settingDock(false), menuOnly)
-        XCTAssertEqual(both.settingMenuBar(false), dockOnly)
-
-        let corrupt = AppearanceSettings(showInDock: false, showInMenuBar: false)
-        XCTAssertTrue(corrupt.showInMenuBar)
+        dockOnly.save(to: defaults)
+        XCTAssertEqual(AppearanceSettings.load(from: defaults), dockOnly)
     }
 
     func testPermissionErrorsAreRecognizedAsDataAccessDenial() throws {
