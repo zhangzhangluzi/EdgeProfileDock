@@ -5,15 +5,21 @@ struct WindowQueryBudget {
     let deadline: TimeInterval
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    enum Expired: Error { case deadline }
+    enum Failure: Error { case deadline, accessibilityRequired, unavailable }
 
     func call<T>(on element: AXUIElement? = nil, _ operation: () -> T) throws -> T {
         let remaining = deadline - now()
-        guard remaining >= 0.03 else { throw Expired.deadline }
+        guard remaining >= 0.03 else { throw Failure.deadline }
         if let element {
             AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.25)))
         }
         return operation()
+    }
+
+    func accessibilityCall(on element: AXUIElement? = nil, _ operation: () -> AXError) throws -> AXError {
+        let result = try call(on: element, operation)
+        if result == .apiDisabled { throw Failure.accessibilityRequired }
+        return result
     }
 }
 
@@ -21,6 +27,7 @@ struct WindowScan {
     let directories: Set<String>
     let observesWindowChanges: Bool
     let needsFollowUp: Bool
+    let unrecognizedProfileNames: Set<String>
 }
 
 final class EdgeWindows: @unchecked Sendable {
@@ -49,6 +56,7 @@ final class EdgeWindows: @unchecked Sendable {
     private var profiles: [EdgeProfile] = []
     private var windows: [TrackedWindow] = []
     private var lastMapping: [String: [AXUIElement]] = [:]
+    private var unrecognizedProfileNames: Set<String> = []
     private var needsFollowUp = false
     private var openingUntil: [String: TimeInterval] = [:]
 
@@ -68,16 +76,23 @@ final class EdgeWindows: @unchecked Sendable {
         }
     }
 
-    func scan(profiles: [EdgeProfile]) async -> WindowScan? {
+    func scan(profiles: [EdgeProfile]) async -> Result<WindowScan, WindowQueryBudget.Failure> {
         let budget = WindowQueryBudget(deadline: ProcessInfo.processInfo.systemUptime + 1.2)
         return await onQueue {
             self.updateProfiles(profiles)
-            guard let mapping = try? self.byProfileDirectory(using: budget) else { return nil }
-            return WindowScan(
-                directories: Set(mapping.keys),
-                observesWindowChanges: self.observesCreation && self.windows.allSatisfy(\.observesDestruction),
-                needsFollowUp: self.needsFollowUp
-            )
+            do {
+                guard let mapping = try self.byProfileDirectory(using: budget) else { return .failure(.unavailable) }
+                return .success(WindowScan(
+                    directories: Set(mapping.keys),
+                    observesWindowChanges: self.observesCreation && self.windows.allSatisfy(\.observesDestruction),
+                    needsFollowUp: self.needsFollowUp,
+                    unrecognizedProfileNames: self.unrecognizedProfileNames
+                ))
+            } catch let failure as WindowQueryBudget.Failure {
+                return .failure(failure)
+            } catch {
+                return .failure(.unavailable)
+            }
         }
     }
 
@@ -87,7 +102,13 @@ final class EdgeWindows: @unchecked Sendable {
         await onQueue {
             self.updateProfiles(profiles)
             let budget = WindowQueryBudget(deadline: deadline)
-            return (try? self.open(directory, existingOnly: existingOnly, using: budget)) ?? .unavailable
+            do {
+                return try self.open(directory, existingOnly: existingOnly, using: budget)
+            } catch WindowQueryBudget.Failure.accessibilityRequired {
+                return .accessibilityRequired
+            } catch {
+                return .unavailable
+            }
         }
     }
 
@@ -113,7 +134,7 @@ final class EdgeWindows: @unchecked Sendable {
         guard observer == nil else { return }
 
         var observer: AXObserver?
-        let result = try budget.call {
+        let result = try budget.accessibilityCall {
             AXObserverCreate(application.processIdentifier, { _, _, _, context in
                 guard let context else { return }
                 Unmanaged<ChangeHandler>.fromOpaque(context).takeUnretainedValue().notify()
@@ -182,12 +203,16 @@ final class EdgeWindows: @unchecked Sendable {
             directories[alias.name] = alias.directory
         }
         var result: [String: [AXUIElement]] = [:]
+        unrecognizedProfileNames.removeAll()
         for index in windows.indices {
             let window = windows[index]
             if let directory = window.profileName.flatMap({ directories[$0] }) {
                 result[directory, default: []].append(window.element)
                 openingUntil.removeValue(forKey: directory)
             } else {
+                if let name = window.profileName, profilesByName[name] == nil {
+                    unrecognizedProfileNames.insert(name)
+                }
                 if window.nameLookups < Self.maxNameLookups { needsFollowUp = true }
                 windows[index].profileName = nil
             }
@@ -209,10 +234,10 @@ final class EdgeWindows: @unchecked Sendable {
         for var window in candidates {
             if remaining.count == capacity { break }
             var value: CFTypeRef?
-            let alive = try budget.call(on: window.element) {
-                AXUIElementCopyAttributeValue(window.element, kAXRoleAttribute as CFString, &value) != .invalidUIElement
+            let status = try budget.accessibilityCall(on: window.element) {
+                AXUIElementCopyAttributeValue(window.element, kAXRoleAttribute as CFString, &value)
             }
-            if alive {
+            if status != .invalidUIElement {
                 window.onCurrentSpace = false
                 remaining.append(window)
             }
@@ -257,18 +282,20 @@ final class EdgeWindows: @unchecked Sendable {
 
     private func focus(_ window: AXUIElement, using budget: WindowQueryBudget) throws -> Bool {
         if (try attribute(window, kAXMinimizedAttribute, using: budget) as Bool?) == true {
-            _ = try budget.call(on: window) {
+            _ = try budget.accessibilityCall(on: window) {
                 AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
         }
-        let raised = try budget.call(on: window) { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
+        let raised = try budget.accessibilityCall(on: window) { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
         guard raised == .success else { return false }
-        _ = try? budget.call(on: window) {
+        let main = try? budget.call(on: window) {
             AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
+        if main == .apiDisabled { throw WindowQueryBudget.Failure.accessibilityRequired }
         let frontmost = try? budget.call(on: element) {
             AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         }
+        if frontmost == .apiDisabled { throw WindowQueryBudget.Failure.accessibilityRequired }
         return frontmost == .success || application.isActive || (try? budget.call { application.activate() }) == true
     }
 
@@ -284,14 +311,14 @@ final class EdgeWindows: @unchecked Sendable {
         let title = alias.flatMap { $0.directory == directory ? $0.name : nil } ?? profile.displayName
         guard let item = items.first(where: { $0.name == title }),
               (try attribute(item.element, kAXEnabledAttribute, using: budget) as Bool?) == true else { return nil }
-        return try budget.call(on: item.element) {
+        return try budget.accessibilityCall(on: item.element) {
             AXUIElementPerformAction(item.element, kAXPressAction as CFString)
         }
     }
 
     private func observe(_ notification: String, on element: AXUIElement, using budget: WindowQueryBudget) throws -> Bool {
         guard let observer else { return false }
-        let result = try budget.call(on: element) {
+        let result = try budget.accessibilityCall(on: element) {
             AXObserverAddNotification(
                 observer, element, notification as CFString, Unmanaged.passUnretained(changeHandler).toOpaque()
             )
@@ -301,7 +328,7 @@ final class EdgeWindows: @unchecked Sendable {
 
     private func attribute<T>(_ element: AXUIElement, _ key: String, using budget: WindowQueryBudget) throws -> T? {
         var value: CFTypeRef?
-        let result = try budget.call(on: element) { AXUIElementCopyAttributeValue(element, key as CFString, &value) }
+        let result = try budget.accessibilityCall(on: element) { AXUIElementCopyAttributeValue(element, key as CFString, &value) }
         return result == .success ? value as? T : nil
     }
 

@@ -18,6 +18,16 @@ struct LauncherRetryState {
     }
 }
 
+struct UnrecognizedProfileRefresh {
+    private var requestedNames: Set<String> = []
+
+    mutating func shouldReadProfiles(for names: Set<String>) -> Bool {
+        guard !names.isSubset(of: requestedNames) else { return false }
+        requestedNames.formUnion(names)
+        return true
+    }
+}
+
 @MainActor
 final class ProfileWindowMonitor: ObservableObject {
     typealias ProfileResult = Result<[EdgeProfile], ProfileReaderError>
@@ -34,16 +44,17 @@ final class ProfileWindowMonitor: ObservableObject {
             updateMonitoring()
         }
     }
-    @Published private(set) var hasAccessibility = AXIsProcessTrusted()
+    @Published private(set) var hasAccessibility: Bool
     @Published private(set) var displayedCount = 0
     @Published private(set) var supportsWindowIcons = false
     @Published private(set) var failedCount = 0
 
     private let defaults: UserDefaults
+    private let accessibilityCheck: () -> Bool
     private var launchers: [String: CreatedLauncher] = [:]
     private var profileResults: [EdgeBrowser: ProfileResult] = [:]
     private var profileLoads: [EdgeBrowser: ProfileLoad] = [:]
-    private var nextProfileCheck: [EdgeBrowser: TimeInterval] = [:]
+    private var unrecognizedProfileRefreshes: [EdgeBrowser: UnrecognizedProfileRefresh] = [:]
     private var profileReadsSuspended = false
     private var trackers: [EdgeBrowser: EdgeWindows] = [:]
     private var snapshots: [EdgeBrowser: Set<String>] = [:]
@@ -66,9 +77,11 @@ final class ProfileWindowMonitor: ObservableObject {
     var onProfilesChanged: ((EdgeBrowser, ProfileResult) -> Void)?
     var onNeedsAttention: ((EdgeBrowser) -> Void)?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, accessibilityCheck: @escaping () -> Bool = AXIsProcessTrusted) {
         self.defaults = defaults
+        self.accessibilityCheck = accessibilityCheck
         isEnabled = defaults.bool(forKey: "ShowProfileWindowIcons")
+        hasAccessibility = accessibilityCheck()
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(openProfileRequest(_:)), name: WindowDock.openProfileNotification,
@@ -122,7 +135,6 @@ final class ProfileWindowMonitor: ObservableObject {
     }
 
     func openAccessibilitySettings() {
-        checkAccessibility()
         if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(settings)
         }
@@ -130,13 +142,11 @@ final class ProfileWindowMonitor: ObservableObject {
 
     func requestAccessibility() {
         let flag = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([flag: true] as CFDictionary)
-        checkAccessibility()
+        updateAccessibility(AXIsProcessTrustedWithOptions([flag: true] as CFDictionary))
     }
 
     func checkAccessibility() {
-        readAccessibility()
-        if configured && isEnabled { scheduleRefresh() }
+        updateAccessibility(accessibilityCheck())
     }
 
     func cachedProfiles(for browser: EdgeBrowser) -> ProfileResult? { profileResults[browser] }
@@ -150,7 +160,6 @@ final class ProfileWindowMonitor: ObservableObject {
         var load = ProfileLoad()
         if let completion { load.completions.append(completion) }
         profileLoads[browser] = load
-        nextProfileCheck[browser] = ProcessInfo.processInfo.systemUptime + 12
         let token = load.token
         Task { [weak self] in
             let result = await ProfileReader.loadInBackground(for: browser)
@@ -170,7 +179,7 @@ final class ProfileWindowMonitor: ObservableObject {
         profileReadsSuspended = true
         profileLoads.removeAll()
         profileResults.removeAll()
-        nextProfileCheck.removeAll()
+        unrecognizedProfileRefreshes.removeAll()
     }
 
     func resumeProfileReads() {
@@ -188,25 +197,23 @@ final class ProfileWindowMonitor: ObservableObject {
         scheduleRefresh()
     }
 
-    private func readAccessibility() {
-        let trusted = AXIsProcessTrusted()
+    private func updateAccessibility(_ trusted: Bool) {
         if hasAccessibility != trusted { hasAccessibility = trusted }
+        if !trusted {
+            stopTracking()
+        } else if configured && isEnabled {
+            scheduleRefresh()
+        }
     }
 
     private func updateMonitoring() {
         guard isEnabled, configured else {
-            timer?.invalidate()
-            timer = nil
-            refreshWork?.cancel()
-            refreshWork = nil
+            stopTracking()
             DistributedNotificationCenter.default().removeObserver(self, name: WindowDock.focusNotification, object: nil)
             NSWorkspace.shared.notificationCenter.removeObserver(self)
             isObservingEvents = false
-            EdgeBrowser.allCases.forEach { removeTracker(for: $0) }
             failed.removeAll()
             updateFailedCount()
-            followUpsRemaining = 3
-            reconcile([])
             return
         }
 
@@ -227,10 +234,16 @@ final class ProfileWindowMonitor: ObservableObject {
     }
 
     @objc private func workspaceChanged(_ notification: Notification) {
+        guard hasAccessibility, !launchers.isEmpty else { return }
         if notification.name == NSWorkspace.didLaunchApplicationNotification ||
             notification.name == NSWorkspace.didTerminateApplicationNotification {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  launchers.values.contains(where: { $0.browser.bundleIdentifier == app.bundleIdentifier }) else { return }
+                  let browser = launchers.values.first(where: { $0.browser.bundleIdentifier == app.bundleIdentifier })?.browser
+            else { return }
+            if notification.name == NSWorkspace.didLaunchApplicationNotification,
+               profileResults[browser] == .failure(.localStateMissing) {
+                profileResults.removeValue(forKey: browser)
+            }
         }
         scheduleRefresh()
     }
@@ -250,9 +263,18 @@ final class ProfileWindowMonitor: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func setFallbackInterval(_ interval: TimeInterval) {
+    var fallbackInterval: TimeInterval? { timer?.timeInterval }
+
+    static func fallbackInterval(trackingWindows: Bool, needsRecovery: Bool) -> TimeInterval? {
+        guard trackingWindows else { return nil }
+        return needsRecovery ? 2.5 : 60
+    }
+
+    private func setFallbackInterval(_ interval: TimeInterval?) {
         guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
+        timer = nil
+        guard let interval else { return }
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
         }
@@ -263,17 +285,12 @@ final class ProfileWindowMonitor: ObservableObject {
 
     private func refresh() {
         guard isEnabled, configured else { return }
-        readAccessibility()
         guard hasAccessibility else {
-            EdgeBrowser.allCases.forEach { removeTracker(for: $0) }
-            reconcile([])
-            // 授权变化由系统通知和应用回到前台时的检查处理，这里只做低频兜底。
-            setFallbackInterval(15)
+            stopTracking()
             return
         }
 
         let browsers = Set(launchers.values.map(\.browser))
-        let now = ProcessInfo.processInfo.systemUptime
         for browser in EdgeBrowser.allCases {
             guard browsers.contains(browser),
                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
@@ -281,7 +298,7 @@ final class ProfileWindowMonitor: ObservableObject {
                 removeTracker(for: browser)
                 continue
             }
-            if now >= nextProfileCheck[browser, default: 0] { loadProfiles(for: browser) }
+            if profileResults[browser] == nil { loadProfiles(for: browser) }
             guard case .success(let profiles) = profileResults[browser] else { continue }
             let tracker = tracker(for: browser, application: app)
             guard scanning.insert(browser).inserted else {
@@ -292,8 +309,12 @@ final class ProfileWindowMonitor: ObservableObject {
                 let result = await tracker.scan(profiles: profiles)
                 guard let self, self.isEnabled, self.trackers[browser] === tracker else { return }
                 self.scanning.remove(browser)
+                if case .failure(.accessibilityRequired) = result {
+                    self.updateAccessibility(false)
+                    return
+                }
                 if self.profileResults[browser] == .success(profiles) {
-                    self.updateSnapshot(result, for: browser)
+                    self.updateSnapshot(try? result.get(), for: browser)
                 }
                 if self.rescan.remove(browser) != nil { self.enqueueRefresh(after: 0.15) }
                 self.updateDisplayedIcons()
@@ -310,6 +331,10 @@ final class ProfileWindowMonitor: ObservableObject {
         snapshots[browser] = scan.directories
         if scan.observesWindowChanges { recovering.remove(browser) } else { recovering.insert(browser) }
         if scan.needsFollowUp { followingUp.insert(browser) } else { followingUp.remove(browser) }
+        if unrecognizedProfileRefreshes[browser, default: UnrecognizedProfileRefresh()]
+            .shouldReadProfiles(for: scan.unrecognizedProfileNames) {
+            loadProfiles(for: browser)
+        }
     }
 
     private func updateDisplayedIcons() {
@@ -318,7 +343,9 @@ final class ProfileWindowMonitor: ObservableObject {
         })
         let waitingForLauncher = reconcile(displayed)
         let needsRecovery = !recovering.isEmpty
-        setFallbackInterval(needsRecovery || waitingForLauncher ? 2.5 : 12)
+        setFallbackInterval(Self.fallbackInterval(
+            trackingWindows: !trackers.isEmpty, needsRecovery: needsRecovery || waitingForLauncher
+        ))
         if needsRecovery || !followingUp.isEmpty || waitingForLauncher {
             // 窗口创建通知有时早于工具栏出现。
             if followUpsRemaining > 0 && refreshWork == nil {
@@ -330,7 +357,17 @@ final class ProfileWindowMonitor: ObservableObject {
         }
     }
 
+    private func stopTracking() {
+        setFallbackInterval(nil)
+        refreshWork?.cancel()
+        refreshWork = nil
+        EdgeBrowser.allCases.forEach { removeTracker(for: $0) }
+        followUpsRemaining = 3
+        reconcile([])
+    }
+
     private func removeTracker(for browser: EdgeBrowser) {
+        unrecognizedProfileRefreshes.removeValue(forKey: browser)
         trackers.removeValue(forKey: browser)
         snapshots.removeValue(forKey: browser)
         scanning.remove(browser)
@@ -470,6 +507,7 @@ final class ProfileWindowMonitor: ObservableObject {
 
         let deadline = ProcessInfo.processInfo.systemUptime + 2.2
         var finished = false
+        var waitingForProfiles = false
         func finish(_ result: WindowDock.OpenResult) {
             guard !finished else { return }
             finished = true
@@ -479,7 +517,7 @@ final class ProfileWindowMonitor: ObservableObject {
         // 回复时限单独由主线程控制。等待系统文件授权或浏览器 AX 调用时也能及时回复。
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, !finished else { return }
-            if self.profileResults[browser] == nil {
+            if waitingForProfiles {
                 finish(.handled)
                 self.onNeedsAttention?(browser)
             } else {
@@ -490,13 +528,14 @@ final class ProfileWindowMonitor: ObservableObject {
 
         let open: (ProfileResult) -> Void = { [weak self] result in
             guard let self, !finished else { return }
+            waitingForProfiles = false
             guard case .success(let profiles) = result else {
                 timeout.cancel()
                 finish(.handled)
                 self.onNeedsAttention?(browser)
                 return
             }
-            guard AXIsProcessTrusted() else {
+            guard self.hasAccessibility else {
                 timeout.cancel()
                 finish(.accessibilityRequired)
                 return
@@ -513,10 +552,26 @@ final class ProfileWindowMonitor: ObservableObject {
                 )
                 timeout.cancel()
                 finish(result)
-                if let self, self.isEnabled { self.scheduleRefresh() }
+                guard let self else { return }
+                if result == .accessibilityRequired && self.trackers[browser] === tracker {
+                    self.updateAccessibility(false)
+                } else if self.isEnabled && self.hasAccessibility {
+                    self.scheduleRefresh()
+                }
             }
         }
-        if let result = profileResults[browser] { open(result) } else { loadProfiles(for: browser, then: open) }
+        if let result = profileResults[browser] {
+            if case .success(let profiles) = result,
+               !profiles.contains(where: { $0.isAvailable && $0.directory == launcher.profileDirectory }) {
+                waitingForProfiles = true
+                loadProfiles(for: browser, then: open)
+            } else {
+                open(result)
+            }
+        } else {
+            waitingForProfiles = true
+            loadProfiles(for: browser, then: open)
+        }
     }
 
     @objc private func focusRequest(_ notification: Notification) {

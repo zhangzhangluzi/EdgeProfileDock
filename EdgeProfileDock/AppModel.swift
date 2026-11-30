@@ -43,9 +43,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var needsDataAccess = false
     @Published private(set) var isLoadingProfiles = false
     private var didBootstrap = false
-    private var dataAccessTimer: Timer?
-    private var dataAccessChecksLeft = 0
-    private var dataAccessCheckRunning = false
     private var profileLoadToken = 0
     private var hintAllowPrompt = false
     private var isRequestingDataAccess = false
@@ -59,10 +56,7 @@ final class AppModel: ObservableObject {
     }
 
     func bootstrap() {
-        guard !didBootstrap else {
-            windowMonitor.checkAccessibility()
-            return
-        }
+        guard !didBootstrap else { return }
         didBootstrap = true
         refreshBrowsers()
         refreshCreated()
@@ -129,13 +123,18 @@ final class AppModel: ObservableObject {
     func selectBrowser(_ browser: EdgeBrowser) {
         if selectedBrowser != browser {
             selectedBrowser = browser
+            profileLoadToken += 1
+            isLoadingProfiles = false
             profiles = []
             selectedProfileIDs.removeAll()
             hintAllowPrompt = false
             setNeedsDataAccess(false)
-            if let cached = windowMonitor.cachedProfiles(for: browser) { applyProfiles(cached) }
         }
-        refreshProfiles()
+        if let cached = windowMonitor.cachedProfiles(for: browser) {
+            applyProfiles(cached)
+        } else {
+            refreshProfiles()
+        }
     }
 
     func refreshProfiles() {
@@ -178,7 +177,7 @@ final class AppModel: ObservableObject {
             if error == .accessDenied {
                 // 管理窗中有专门的授权提示，这里不再重复显示错误。
                 setNeedsDataAccess(true)
-                if hintAllowPrompt { statusMessage = "请在系统弹出的窗口中点击「允许」。" }
+                if hintAllowPrompt { statusMessage = "请在系统弹窗中点击「允许」，再点「刷新资料」。" }
             } else {
                 setNeedsDataAccess(false)
                 errorMessage = error.localizedDescription
@@ -192,7 +191,6 @@ final class AppModel: ObservableObject {
         errorMessage = nil
         statusMessage = nil
         isRequestingDataAccess = true
-        stopDataAccessChecks()
         windowMonitor.suspendProfileReads()
         Task { [weak self] in
             let reset = await EdgeDataAccess.resetDecisionInBackground()
@@ -211,41 +209,6 @@ final class AppModel: ObservableObject {
 
     private func setNeedsDataAccess(_ needed: Bool) {
         if needsDataAccess != needed { needsDataAccess = needed }
-        if needed { startDataAccessChecks() } else { stopDataAccessChecks() }
-    }
-
-    /// 授权窗口出现期间读取会被拒绝。点击「允许」后应用不一定回到前台，所以短时间内反复检查。
-    private func startDataAccessChecks() {
-        guard dataAccessTimer == nil else { return }
-        dataAccessChecksLeft = 60
-        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.checkDataAccess() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        dataAccessTimer = timer
-    }
-
-    private func checkDataAccess() {
-        guard !dataAccessCheckRunning, !isRequestingDataAccess else { return }
-        dataAccessCheckRunning = true
-        let browser = selectedBrowser
-        windowMonitor.loadProfiles(for: browser) { [weak self] result in
-            guard let self else { return }
-            self.dataAccessCheckRunning = false
-            guard self.dataAccessTimer != nil, self.selectedBrowser == browser else { return }
-            self.dataAccessChecksLeft -= 1
-            if case .success = result {
-                self.applyProfiles(result)
-            } else if self.dataAccessChecksLeft <= 0 {
-                self.stopDataAccessChecks()
-            }
-        }
-    }
-
-    private func stopDataAccessChecks() {
-        dataAccessTimer?.invalidate()
-        dataAccessTimer = nil
-        dataAccessCheckRunning = false
     }
 
     func refreshCreated() {

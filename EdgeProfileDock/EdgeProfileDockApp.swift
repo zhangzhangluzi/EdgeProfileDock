@@ -152,9 +152,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        model.windowMonitor.checkAccessibility()
         model.refreshLoginItemStatus()
-        if model.needsDataAccess { model.refreshProfiles() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -198,7 +196,6 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
             updateDockIcon()
         }
 
-        model.windowMonitor.checkAccessibility()
         NSApp.activate()
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -206,7 +203,6 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let monitor = model.windowMonitor
-        monitor.checkAccessibility()
         menu.removeAllItems()
         let status = NSMenuItem(title: monitor.activityDescription, action: nil, keyEquivalent: "")
         status.isEnabled = false

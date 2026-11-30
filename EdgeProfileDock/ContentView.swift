@@ -19,7 +19,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     private let chosenCount = NSTextField(labelWithString: "")
     private let feedback = NSTextField(wrappingLabelWithString: "")
     private let profileEmpty = NSTextField(labelWithString: "暂无可显示的资料。")
-    private let dataAccessNotice = NSTextField(wrappingLabelWithString: ProfileReaderError.accessDenied.errorDescription ?? "")
+    private let dataAccessNotice = NSTextField(wrappingLabelWithString: "允许访问 Edge 资料后，点击「刷新资料」。")
     private var dataAccessRow: NSStackView!
     private let launcherEmpty = NSTextField(labelWithString: "勾选资料后可创建快捷方式。")
     private var profileScroll: NSScrollView!

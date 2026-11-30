@@ -105,6 +105,58 @@ final class EdgeProfileDockTests: XCTestCase {
         monitor.isEnabled = false
     }
 
+    @MainActor
+    func testWindowMonitoringReusesAccessibilityStatusUntilChecked() throws {
+        let suite = "EdgeProfileDockTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "ShowProfileWindowIcons")
+        var checks = 0
+        var trusted = true
+        let monitor = ProfileWindowMonitor(defaults: defaults) {
+            checks += 1
+            return trusted
+        }
+        XCTAssertEqual(checks, 1)
+        monitor.configure([])
+        monitor.isEnabled = false
+        monitor.isEnabled = true
+        XCTAssertEqual(checks, 1)
+        XCTAssertNil(monitor.fallbackInterval)
+
+        trusted = false
+        monitor.checkAccessibility()
+        XCTAssertEqual(checks, 2)
+        XCTAssertFalse(monitor.hasAccessibility)
+        XCTAssertNil(monitor.fallbackInterval)
+        monitor.isEnabled = false
+    }
+
+    @MainActor
+    func testFallbackStopsWithoutTrackedWindowsAndSlowsWhenStable() {
+        XCTAssertNil(ProfileWindowMonitor.fallbackInterval(trackingWindows: false, needsRecovery: false))
+        XCTAssertNil(ProfileWindowMonitor.fallbackInterval(trackingWindows: false, needsRecovery: true))
+        XCTAssertEqual(ProfileWindowMonitor.fallbackInterval(trackingWindows: true, needsRecovery: true), 2.5)
+        XCTAssertEqual(ProfileWindowMonitor.fallbackInterval(trackingWindows: true, needsRecovery: false), 60)
+    }
+
+    func testUnrecognizedProfilesRequestOneReadPerNewName() {
+        var refresh = UnrecognizedProfileRefresh()
+        XCTAssertFalse(refresh.shouldReadProfiles(for: []))
+        XCTAssertTrue(refresh.shouldReadProfiles(for: ["新资料"]))
+        XCTAssertFalse(refresh.shouldReadProfiles(for: ["新资料"]))
+        XCTAssertTrue(refresh.shouldReadProfiles(for: ["新资料", "另一份资料"]))
+        XCTAssertFalse(refresh.shouldReadProfiles(for: ["另一份资料"]))
+    }
+
+    func testWindowQueryReportsAccessDenialSeparatelyFromOtherFailures() throws {
+        let budget = WindowQueryBudget(deadline: 1.2, now: { 0 })
+        XCTAssertThrowsError(try budget.accessibilityCall { .apiDisabled }) {
+            XCTAssertEqual($0 as? WindowQueryBudget.Failure, .accessibilityRequired)
+        }
+        XCTAssertEqual(try budget.accessibilityCall { .cannotComplete }, .cannotComplete)
+    }
+
     func testWindowQueryUsesOneDeadlineAcrossOperations() throws {
         var now: TimeInterval = 0
         let budget = WindowQueryBudget(deadline: 1.2, now: { now })
