@@ -201,6 +201,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         profileScroll.isHidden = profiles.isEmpty
         dataAccessRow.isHidden = !model.needsDataAccess
         profileEmpty.isHidden = !profiles.isEmpty || model.needsDataAccess
+        profileEmpty.stringValue = model.isLoadingProfiles ? "正在读取 Edge 资料…" : "暂无可显示的资料。"
         profileActions.isHidden = profiles.isEmpty
         chosenCount.stringValue = "已选 \(selectedProfiles.count) 项"
         createButton.isEnabled = !selectedProfiles.isEmpty

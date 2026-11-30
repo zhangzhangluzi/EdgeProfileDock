@@ -55,9 +55,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var appearance = AppearanceSettings.load()
     /// 读取 Edge 资料被系统的「访问其他 App 的数据」保护拒绝。
     @Published private(set) var needsDataAccess = false
+    @Published private(set) var isLoadingProfiles = false
     private var didBootstrap = false
     private var dataAccessTimer: Timer?
     private var dataAccessChecksLeft = 0
+    private var dataAccessCheckRunning = false
+    private var profileLoadToken = 0
+    private var hintAllowPrompt = false
 
     func bootstrap() {
         guard !didBootstrap else {
@@ -65,7 +69,10 @@ final class AppModel: ObservableObject {
             return
         }
         didBootstrap = true
-        refresh()
+        // 首次读取 Edge 资料可能触发系统授权窗口，读取会等待数秒。
+        // 先在后台完成这次读取，再启动窗口监听，避免监听在主线程读取时卡住界面。
+        refreshBrowsers()
+        refreshProfiles { [weak self] in self?.refreshCreated() }
     }
 
     func refreshLoginItemStatus() {
@@ -123,26 +130,55 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshProfiles() {
+    func refreshProfiles(then completion: (() -> Void)? = nil) {
         errorMessage = nil
         statusMessage = nil
         guard BrowserDetector.isInstalled(selectedBrowser) else {
+            profileLoadToken += 1
+            isLoadingProfiles = false
             profiles = []
             selectedProfileIDs.removeAll()
             errorMessage = "未安装 \(selectedBrowser.displayName)。"
+            completion?()
             return
         }
-        do {
-            profiles = try ProfileReader.loadProfiles(for: selectedBrowser)
+        let browser = selectedBrowser
+        profileLoadToken += 1
+        let token = profileLoadToken
+        isLoadingProfiles = true
+        Task { [weak self] in
+            let result = await Self.loadInBackground(browser)
+            guard let self else { return }
+            // 读取期间切换了浏览器或再次刷新时，只采用最新一次的结果。
+            if token == self.profileLoadToken {
+                self.isLoadingProfiles = false
+                self.applyProfiles(result, for: browser)
+            }
+            completion?()
+        }
+    }
+
+    nonisolated private static func loadInBackground(_ browser: EdgeBrowser) async -> Result<[EdgeProfile], Error> {
+        await Task.detached(priority: .userInitiated) {
+            Result { try ProfileReader.loadProfiles(for: browser) }
+        }.value
+    }
+
+    private func applyProfiles(_ result: Result<[EdgeProfile], Error>, for browser: EdgeBrowser) {
+        switch result {
+        case .success(let loaded):
+            hintAllowPrompt = false
+            profiles = loaded
             selectedProfileIDs.formIntersection(profiles.filter(\.isAvailable).map(\.id))
-            windowMonitor.updateProfiles(profiles, for: selectedBrowser)
+            windowMonitor.updateProfiles(profiles, for: browser)
             setNeedsDataAccess(false)
-        } catch {
+        case .failure(let error):
             profiles = []
             selectedProfileIDs.removeAll()
             if case ProfileReaderError.accessDenied = error {
                 // 管理窗中有专门的授权提示，这里不再重复显示错误。
                 setNeedsDataAccess(true)
+                if hintAllowPrompt { statusMessage = "请在系统弹出的窗口中点击「允许」。" }
             } else {
                 setNeedsDataAccess(false)
                 errorMessage = error.localizedDescription
@@ -159,8 +195,8 @@ final class AppModel: ObservableObject {
             return
         }
         stopDataAccessChecks()
+        hintAllowPrompt = true
         refreshProfiles()
-        if needsDataAccess { statusMessage = "请在系统弹出的窗口中点击「允许」。" }
     }
 
     func openDataAccessSettings() { EdgeDataAccess.openSettings() }
@@ -182,13 +218,22 @@ final class AppModel: ObservableObject {
     }
 
     private func checkDataAccess() {
-        dataAccessChecksLeft -= 1
-        if (try? ProfileReader.loadProfiles(for: selectedBrowser)) != nil {
-            stopDataAccessChecks()
-            refresh()
-            statusMessage = "已获得授权，资料已刷新。"
-        } else if dataAccessChecksLeft <= 0 {
-            stopDataAccessChecks()
+        guard !dataAccessCheckRunning else { return }
+        dataAccessCheckRunning = true
+        let browser = selectedBrowser
+        Task { [weak self] in
+            let readable = (try? await Self.loadInBackground(browser).get()) != nil
+            guard let self else { return }
+            self.dataAccessCheckRunning = false
+            guard self.dataAccessTimer != nil else { return }
+            self.dataAccessChecksLeft -= 1
+            if readable {
+                self.stopDataAccessChecks()
+                self.refresh()
+                self.statusMessage = "已获得授权，资料已刷新。"
+            } else if self.dataAccessChecksLeft <= 0 {
+                self.stopDataAccessChecks()
+            }
         }
     }
 
