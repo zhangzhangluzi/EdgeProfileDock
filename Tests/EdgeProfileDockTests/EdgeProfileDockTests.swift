@@ -183,4 +183,32 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertEqual(helper.terminationStatus, 0)
         XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "-a")
     }
+
+    func testAppearanceDefaultsToMenuBarOnly() throws {
+        let suite = "EdgeProfileDockTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppearanceSettings.load(from: defaults)
+        XCTAssertFalse(settings.showInDock)
+        XCTAssertTrue(settings.showInMenuBar)
+
+        settings.settingDock(true).save(to: defaults)
+        XCTAssertEqual(AppearanceSettings.load(from: defaults), AppearanceSettings(showInDock: true, showInMenuBar: true))
+    }
+
+    func testAppearanceNeverHidesBothEntries() throws {
+        let menuOnly = AppearanceSettings(showInDock: false, showInMenuBar: true)
+        XCTAssertEqual(menuOnly.settingMenuBar(false), AppearanceSettings(showInDock: true, showInMenuBar: false))
+
+        let dockOnly = AppearanceSettings(showInDock: true, showInMenuBar: false)
+        XCTAssertEqual(dockOnly.settingDock(false), AppearanceSettings(showInDock: false, showInMenuBar: true))
+
+        let both = AppearanceSettings(showInDock: true, showInMenuBar: true)
+        XCTAssertEqual(both.settingDock(false), menuOnly)
+        XCTAssertEqual(both.settingMenuBar(false), dockOnly)
+
+        let corrupt = AppearanceSettings(showInDock: false, showInMenuBar: false)
+        XCTAssertTrue(corrupt.showInMenuBar)
+    }
 }

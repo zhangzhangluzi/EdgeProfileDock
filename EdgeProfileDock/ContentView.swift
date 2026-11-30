@@ -9,6 +9,9 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     private let browserPicker = NSSegmentedControl()
     private let monitorSwitch = NSSwitch()
     private let loginCheckbox = NSButton(checkboxWithTitle: "登录时启动", target: nil, action: nil)
+    private let dockCheckbox = NSButton(checkboxWithTitle: "在程序坞显示", target: nil, action: nil)
+    private let menuBarCheckbox = NSButton(checkboxWithTitle: "在菜单栏显示", target: nil, action: nil)
+    private let headerDescription = NSTextField(labelWithString: "")
     private let monitorStatus = NSTextField(labelWithString: "")
     private let permissionStatus = NSTextField(labelWithString: "")
     private let profileTable = NSTableView()
@@ -42,7 +45,7 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
 
     override func loadView() {
         let root = NSView()
-        let sections = stack(.vertical, spacing: 14, [makeHeader(), makeMonitor(), makeProfiles(), makeLaunchers(), feedback])
+        let sections = stack(.vertical, spacing: 14, [makeHeader(), makeAppearance(), makeMonitor(), makeProfiles(), makeLaunchers(), feedback])
         pin(sections, in: root, inset: 20)
         view = root
     }
@@ -62,18 +65,29 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         icon.setAccessibilityElement(false)
         let title = NSTextField(labelWithString: "EdgeProfileDock")
         title.font = .systemFont(ofSize: 20, weight: .semibold)
-        let description = detail("关闭窗口后，可从菜单栏重新打开。")
-        loginCheckbox.target = self
-        loginCheckbox.action = #selector(toggleLaunchAtLogin)
-        loginCheckbox.setAccessibilityLabel("登录时启动")
+        headerDescription.textColor = .secondaryLabelColor
+        headerDescription.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         var actions: [(String, Selector)] = []
         if !UninstallService.isRunningFromApplications() {
             actions.append(("移到应用程序…", #selector(moveToApplications)))
         }
         actions.append(("卸载 EdgeProfileDock…", #selector(showUninstall)))
         return stack(.horizontal, spacing: 12,
-                     [icon, stack(.vertical, spacing: 3, [title, description], fillWidth: false),
-                      spacer(), loginCheckbox, popup("更多", actions: actions)])
+                     [icon, stack(.vertical, spacing: 3, [title, headerDescription], fillWidth: false),
+                      spacer(), popup("更多", actions: actions)])
+    }
+
+    private func makeAppearance() -> NSView {
+        for (checkbox, action) in [(dockCheckbox, #selector(toggleShowInDock)),
+                                   (menuBarCheckbox, #selector(toggleShowInMenuBar)),
+                                   (loginCheckbox, #selector(toggleLaunchAtLogin))] {
+            checkbox.target = self
+            checkbox.action = action
+            checkbox.setAccessibilityLabel(checkbox.title)
+        }
+        dockCheckbox.toolTip = "在程序坞显示 EdgeProfileDock 的图标，点击可打开管理窗口"
+        menuBarCheckbox.toolTip = "在菜单栏显示图标，可打开管理窗口、暂停监听或退出"
+        return group("应用显示", [stack(.vertical, spacing: 6, [dockCheckbox, menuBarCheckbox, loginCheckbox], fillWidth: false)])
     }
 
     private func makeMonitor() -> NSView {
@@ -132,9 +146,17 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
 
     private func syncView() {
         let monitor = model.windowMonitor
+        let appearance = model.appearance
+        dockCheckbox.state = appearance.showInDock ? .on : .off
+        menuBarCheckbox.state = appearance.showInMenuBar ? .on : .off
+        headerDescription.stringValue = switch (appearance.showInDock, appearance.showInMenuBar) {
+        case (true, true): "关闭窗口后，可从程序坞或菜单栏重新打开。"
+        case (true, false): "关闭窗口后，可从程序坞重新打开。"
+        default: "关闭窗口后，可从菜单栏重新打开。"
+        }
         loginCheckbox.title = model.loginItemStatus == .requiresApproval ? "登录启动待允许" : "登录时启动"
         loginCheckbox.state = model.loginItemStatus == .enabled || model.loginItemStatus == .requiresApproval ? .on : .off
-        loginCheckbox.toolTip = model.loginItemStatus == .requiresApproval ? "请在系统设置中允许登录启动" : "登录后在菜单栏启动"
+        loginCheckbox.toolTip = model.loginItemStatus == .requiresApproval ? "请在系统设置中允许登录启动" : "登录后在后台启动"
         monitorStatus.stringValue = monitor.activityDescription
         monitorSwitch.state = monitor.isEnabled ? .on : .off
         permissionStatus.stringValue = monitor.hasAccessibility ? "辅助功能已授权" : "辅助功能待授权"
@@ -359,6 +381,8 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
 
     @objc private func refresh() { model.refresh() }
     @objc private func toggleMonitoring() { model.windowMonitor.isEnabled = monitorSwitch.state == .on }
+    @objc private func toggleShowInDock() { model.setShowInDock(dockCheckbox.state == .on) }
+    @objc private func toggleShowInMenuBar() { model.setShowInMenuBar(menuBarCheckbox.state == .on) }
     @objc private func toggleLaunchAtLogin() { model.setLaunchAtLogin(loginCheckbox.state == .on) }
     @objc private func checkAccessibility() { model.windowMonitor.checkAccessibility() }
     @objc private func requestAccessibility() { model.windowMonitor.requestAccessibility() }

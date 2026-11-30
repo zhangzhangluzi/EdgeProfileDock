@@ -3,6 +3,43 @@ import Combine
 import Foundation
 import ServiceManagement
 
+/// 主程序在程序坞和菜单栏的显示方式。两者至少保留一个，否则应用没有入口。
+struct AppearanceSettings: Equatable {
+    static let dockKey = "ShowInDock"
+    static let menuBarKey = "ShowInMenuBar"
+
+    private(set) var showInDock: Bool
+    private(set) var showInMenuBar: Bool
+
+    init(showInDock: Bool, showInMenuBar: Bool) {
+        self.showInDock = showInDock
+        // 损坏或手动改写的偏好设置也不能让两个入口同时消失。
+        self.showInMenuBar = showInMenuBar || !showInDock
+    }
+
+    /// 默认与旧版一致：只在菜单栏显示。
+    static func load(from defaults: UserDefaults = .standard) -> AppearanceSettings {
+        AppearanceSettings(
+            showInDock: defaults.object(forKey: dockKey) as? Bool ?? false,
+            showInMenuBar: defaults.object(forKey: menuBarKey) as? Bool ?? true
+        )
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(showInDock, forKey: Self.dockKey)
+        defaults.set(showInMenuBar, forKey: Self.menuBarKey)
+    }
+
+    /// 关掉最后一个入口时，自动打开另一个。
+    func settingDock(_ visible: Bool) -> AppearanceSettings {
+        AppearanceSettings(showInDock: visible, showInMenuBar: visible ? showInMenuBar : true)
+    }
+
+    func settingMenuBar(_ visible: Bool) -> AppearanceSettings {
+        AppearanceSettings(showInDock: visible ? showInDock : true, showInMenuBar: visible)
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let windowMonitor = ProfileWindowMonitor()
@@ -15,6 +52,7 @@ final class AppModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
+    @Published private(set) var appearance = AppearanceSettings.load()
     private var didBootstrap = false
 
     func bootstrap() {
@@ -48,6 +86,24 @@ final class AppModel: ObservableObject {
             errorMessage = "请在系统设置的「登录项与扩展」中允许 EdgeProfileDock。"
             SMAppService.openSystemSettingsLoginItems()
         }
+    }
+
+    func setShowInDock(_ visible: Bool) {
+        let updated = appearance.settingDock(visible)
+        apply(updated, autoEnabled: !visible && !appearance.showInMenuBar ? "菜单栏" : nil)
+    }
+
+    func setShowInMenuBar(_ visible: Bool) {
+        let updated = appearance.settingMenuBar(visible)
+        apply(updated, autoEnabled: !visible && !appearance.showInDock ? "程序坞" : nil)
+    }
+
+    private func apply(_ updated: AppearanceSettings, autoEnabled place: String?) {
+        errorMessage = nil
+        statusMessage = place.map { "至少保留一个入口，已改为在\($0)显示。" }
+        guard updated != appearance else { return }
+        updated.save()
+        appearance = updated
     }
 
     func refresh() {

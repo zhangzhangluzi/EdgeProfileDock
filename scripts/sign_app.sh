@@ -92,6 +92,9 @@ echo "==> 使用本机固定身份签名"
 printf '%s\n' "$password" | "$SIGNER" --config-file /dev/null sign --shallow --timestamp-url none \
     --p12-file "$IDENTITY" --p12-password-file /dev/stdin --code-requirements-file "$WORK/requirement" "$APP"
 unset password
+# 本脚本用 umask 077 保护签名口令，签名文件也会随之变成仅所有者可读。
+# 安装包以 root 身份安装后，普通用户无法校验签名，Gatekeeper 也会拒绝，因此在这里放开读权限。
+/bin/chmod -R u+rwX,go+rX,go-w "$APP"
 /usr/bin/codesign --verify --strict -R="$requirement" "$APP"
 
 for installed in /Applications/EdgeProfileDock.app "$HOME/Applications/EdgeProfileDock.app"; do

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import OSLog
 import ServiceManagement
 
@@ -19,6 +20,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private let logger = Logger(subsystem: WindowDock.managerBundleIdentifier, category: "管理窗口")
     private var statusItem: NSStatusItem?
     private var managerWindow: NSWindow?
+    private var appearanceObservation: AnyCancellable?
 
     static func main() {
         let application = NSApplication.shared
@@ -32,7 +34,42 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.bootstrap()
+        NSApp.mainMenu = Self.mainMenu()
+        applyAppearance(model.appearance)
+        appearanceObservation = model.$appearance
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] in self?.applyAppearance($0) }
 
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if !LoginLaunch.startsInBackground(event: event, loginEnabled: SMAppService.mainApp.status == .enabled) {
+            showManager()
+        }
+    }
+
+    /// 按设置切换程序坞图标和菜单栏图标，立即生效。
+    private func applyAppearance(_ appearance: AppearanceSettings) {
+        if appearance.showInMenuBar {
+            if statusItem == nil { statusItem = makeStatusItem() }
+        } else if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+
+        let policy: NSApplication.ActivationPolicy = appearance.showInDock ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        NSApp.setActivationPolicy(policy)
+        // 切换为后台应用时，系统会让出前台，管理窗口可能被别的应用挡住。
+        if let window = managerWindow, window.isVisible {
+            DispatchQueue.main.async {
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        logger.info("显示方式：程序坞 \(appearance.showInDock)，菜单栏 \(appearance.showInMenuBar)")
+    }
+
+    private func makeStatusItem() -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = Self.menuBarIcon()
@@ -43,12 +80,35 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
         menu.delegate = self
         menu.autoenablesItems = false
         item.menu = menu
-        statusItem = item
+        return item
+    }
 
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        if !LoginLaunch.startsInBackground(event: event, loginEnabled: SMAppService.mainApp.status == .enabled) {
-            showManager()
+    /// 在程序坞显示时，应用成为普通前台应用，需要自己的菜单栏菜单。
+    private static func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appMenu = NSMenu(title: "EdgeProfileDock")
+        appMenu.addItem(withTitle: "关于 EdgeProfileDock",
+                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 EdgeProfileDock", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 EdgeProfileDock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        for submenu in [appMenu, windowMenu] {
+            let item = NSMenuItem(title: submenu.title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            main.addItem(item)
         }
+        NSApp.windowsMenu = windowMenu
+        return main
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        add(model.windowMonitor.isEnabled ? "暂停窗口监听" : "启用窗口监听", action: #selector(toggleMonitoring), to: menu)
+        return menu
     }
 
     private static func menuBarIcon() -> NSImage {
@@ -110,7 +170,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
             window = managerWindow
         } else {
             window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 620, height: 670),
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 760),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
@@ -120,8 +180,8 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.contentViewController = ManagerViewController(model: model)
-            window.contentMinSize = NSSize(width: 555, height: 600)
-            window.setContentSize(NSSize(width: 620, height: 670))
+            window.contentMinSize = NSSize(width: 555, height: 690)
+            window.setContentSize(NSSize(width: 620, height: 760))
             window.center()
             managerWindow = window
         }
