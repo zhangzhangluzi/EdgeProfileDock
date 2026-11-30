@@ -58,15 +58,28 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         let policy: NSApplication.ActivationPolicy = appearance.showInDock ? .regular : .accessory
         guard NSApp.activationPolicy() != policy else { return }
+        let wasActive = NSApp.isActive
         NSApp.setActivationPolicy(policy)
-        // 切换为后台应用时，系统会让出前台，管理窗口可能被别的应用挡住。
-        if let window = managerWindow, window.isVisible {
-            DispatchQueue.main.async {
-                NSApp.activate()
-                window.makeKeyAndOrderFront(nil)
+        logger.info("显示方式：程序坞 \(appearance.showInDock, privacy: .public)，菜单栏 \(appearance.showInMenuBar, privacy: .public)，切换时在前台 \(wasActive, privacy: .public)")
+        guard policy == .accessory, let window = managerWindow, window.isVisible else { return }
+        if wasActive {
+            // 应用仍在前台时，程序坞要等它失去前台才移除图标（之前要关掉管理窗才消失）。
+            // 先短暂让出前台，等程序坞移除图标后再把管理窗带回来。
+            NSApp.deactivate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                Self.bringBack(window)
             }
+        } else {
+            DispatchQueue.main.async { Self.bringBack(window) }
         }
-        logger.info("显示方式：程序坞 \(appearance.showInDock)，菜单栏 \(appearance.showInMenuBar)")
+    }
+
+    /// 后台应用不一定能重新取得前台，至少保证管理窗显示在最前。
+    private static func bringBack(_ window: NSWindow) {
+        guard window.isVisible else { return }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { window.orderFrontRegardless() }
     }
 
     private func makeStatusItem() -> NSStatusItem {
