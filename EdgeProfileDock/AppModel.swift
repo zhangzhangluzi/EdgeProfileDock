@@ -53,7 +53,11 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
     @Published private(set) var appearance = AppearanceSettings.load()
+    /// 读取 Edge 资料被系统的「访问其他 App 的数据」保护拒绝。
+    @Published private(set) var needsDataAccess = false
     private var didBootstrap = false
+    private var dataAccessTimer: Timer?
+    private var dataAccessChecksLeft = 0
 
     func bootstrap() {
         guard !didBootstrap else {
@@ -132,11 +136,65 @@ final class AppModel: ObservableObject {
             profiles = try ProfileReader.loadProfiles(for: selectedBrowser)
             selectedProfileIDs.formIntersection(profiles.filter(\.isAvailable).map(\.id))
             windowMonitor.updateProfiles(profiles, for: selectedBrowser)
+            setNeedsDataAccess(false)
         } catch {
             profiles = []
             selectedProfileIDs.removeAll()
-            errorMessage = error.localizedDescription
+            if case ProfileReaderError.accessDenied = error {
+                // 管理窗中有专门的授权提示，这里不再重复显示错误。
+                setNeedsDataAccess(true)
+            } else {
+                setNeedsDataAccess(false)
+                errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    /// 清除本应用的数据访问记录并重新读取，系统会再次弹出授权窗口。
+    func requestDataAccess() {
+        errorMessage = nil
+        statusMessage = nil
+        guard EdgeDataAccess.resetDecision() else {
+            errorMessage = "无法重新申请授权。请点击「打开隐私设置…」，在「完全磁盘访问权限」中允许 EdgeProfileDock。"
+            return
+        }
+        stopDataAccessChecks()
+        refreshProfiles()
+        if needsDataAccess { statusMessage = "请在系统弹出的窗口中点击「允许」。" }
+    }
+
+    func openDataAccessSettings() { EdgeDataAccess.openSettings() }
+
+    private func setNeedsDataAccess(_ needed: Bool) {
+        if needsDataAccess != needed { needsDataAccess = needed }
+        if needed { startDataAccessChecks() } else { stopDataAccessChecks() }
+    }
+
+    /// 授权窗口出现期间读取会被拒绝。点击「允许」后应用不一定回到前台，所以短时间内反复检查。
+    private func startDataAccessChecks() {
+        guard dataAccessTimer == nil else { return }
+        dataAccessChecksLeft = 60
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkDataAccess() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dataAccessTimer = timer
+    }
+
+    private func checkDataAccess() {
+        dataAccessChecksLeft -= 1
+        if (try? ProfileReader.loadProfiles(for: selectedBrowser)) != nil {
+            stopDataAccessChecks()
+            refresh()
+            statusMessage = "已获得授权，资料已刷新。"
+        } else if dataAccessChecksLeft <= 0 {
+            stopDataAccessChecks()
+        }
+    }
+
+    private func stopDataAccessChecks() {
+        dataAccessTimer?.invalidate()
+        dataAccessTimer = nil
     }
 
     func refreshCreated() {

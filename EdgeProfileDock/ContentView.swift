@@ -19,6 +19,8 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     private let chosenCount = NSTextField(labelWithString: "")
     private let feedback = NSTextField(wrappingLabelWithString: "")
     private let profileEmpty = NSTextField(labelWithString: "暂无可显示的资料。")
+    private let dataAccessNotice = NSTextField(wrappingLabelWithString: ProfileReaderError.accessDenied.errorDescription ?? "")
+    private var dataAccessRow: NSStackView!
     private let launcherEmpty = NSTextField(labelWithString: "勾选资料后可创建快捷方式。")
     private var profileScroll: NSScrollView!
     private var launcherScroll: NSScrollView!
@@ -119,9 +121,16 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
         chosenCount.textColor = .secondaryLabelColor
         profileEmpty.textColor = .secondaryLabelColor
         profileActions = stack(.horizontal, spacing: 8, [chosenCount, spacer(), createButton])
+        dataAccessNotice.textColor = .systemOrange
+        dataAccessNotice.setAccessibilityLabel("资料读取待授权")
+        dataAccessRow = stack(.vertical, spacing: 6, [
+            dataAccessNotice,
+            stack(.horizontal, spacing: 8, [button("申请授权…", #selector(requestDataAccess)),
+                                            button("打开隐私设置…", #selector(openDataAccessSettings)), spacer()])
+        ])
         return group("浏览器资料", [
             stack(.horizontal, spacing: 8, [browserPicker, spacer(), button("刷新资料", #selector(refresh))]),
-            profileScroll, profileEmpty, profileActions
+            dataAccessRow, profileScroll, profileEmpty, profileActions
         ])
     }
 
@@ -190,7 +199,8 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         profileScroll.isHidden = profiles.isEmpty
-        profileEmpty.isHidden = !profiles.isEmpty
+        dataAccessRow.isHidden = !model.needsDataAccess
+        profileEmpty.isHidden = !profiles.isEmpty || model.needsDataAccess
         profileActions.isHidden = profiles.isEmpty
         chosenCount.stringValue = "已选 \(selectedProfiles.count) 项"
         createButton.isEnabled = !selectedProfiles.isEmpty
@@ -387,6 +397,8 @@ final class ManagerViewController: NSViewController, NSTableViewDataSource, NSTa
     @objc private func checkAccessibility() { model.windowMonitor.checkAccessibility() }
     @objc private func requestAccessibility() { model.windowMonitor.requestAccessibility() }
     @objc private func openAccessibilitySettings() { model.windowMonitor.openAccessibilitySettings() }
+    @objc private func requestDataAccess() { model.requestDataAccess() }
+    @objc private func openDataAccessSettings() { model.openDataAccessSettings() }
     @objc private func deleteSelected() { model.deleteSelectedLaunchers() }
     @objc private func openFolder() { NSWorkspace.shared.open(LauncherBuilder.applicationsDirectory) }
     @objc private func moveToApplications() { model.moveToApplications() }

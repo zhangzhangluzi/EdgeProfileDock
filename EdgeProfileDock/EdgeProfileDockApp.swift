@@ -146,6 +146,7 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     func applicationDidBecomeActive(_ notification: Notification) {
         model.windowMonitor.checkAccessibility()
         model.refreshLoginItemStatus()
+        if model.needsDataAccess { model.refreshProfiles() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -204,6 +205,9 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
         if !monitor.hasAccessibility {
             add("打开辅助功能设置…", action: #selector(openAccessibilitySettings), to: menu)
         }
+        if model.needsDataAccess {
+            add("授权读取 Edge 资料…", action: #selector(requestDataAccess), to: menu)
+        }
         menu.addItem(.separator())
         add("退出 EdgeProfileDock", action: #selector(quit), to: menu)
     }
@@ -225,6 +229,12 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     @objc private func toggleMonitoring() { model.windowMonitor.isEnabled.toggle() }
+    @objc private func requestDataAccess() {
+        DispatchQueue.main.async { [weak self] in
+            self?.showManager()
+            self?.model.requestDataAccess()
+        }
+    }
     @objc private func openAccessibilitySettings() { model.windowMonitor.openAccessibilitySettings() }
     @objc private func quit() { NSApp.terminate(nil) }
 }

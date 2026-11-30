@@ -211,4 +211,18 @@ final class EdgeProfileDockTests: XCTestCase {
         let corrupt = AppearanceSettings(showInDock: false, showInMenuBar: false)
         XCTAssertTrue(corrupt.showInMenuBar)
     }
+
+    func testPermissionErrorsAreRecognizedAsDataAccessDenial() throws {
+        let denied = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError,
+                             userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))])
+        XCTAssertTrue(ProfileReader.isPermissionDenied(denied))
+        XCTAssertTrue(ProfileReader.isPermissionDenied(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
+        XCTAssertFalse(ProfileReader.isPermissionDenied(NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError)))
+
+        let unreadable = directory.appendingPathComponent("Local State")
+        try Data("{}".utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path) }
+        XCTAssertThrowsError(try Data(contentsOf: unreadable)) { XCTAssertTrue(ProfileReader.isPermissionDenied($0)) }
+    }
 }

@@ -1,8 +1,10 @@
+import AppKit
 import Foundation
 
 enum ProfileReaderError: LocalizedError {
     case localStateMissing
     case localStateUnreadable
+    case accessDenied
     case invalidJSON
 
     var errorDescription: String? {
@@ -11,6 +13,8 @@ enum ProfileReaderError: LocalizedError {
             return "未找到 Edge 资料配置（Local State）。"
         case .localStateUnreadable:
             return "无法读取 Edge 资料配置。"
+        case .accessDenied:
+            return "需要允许 EdgeProfileDock「访问其他 App 的数据」，才能读取 Edge 资料。"
         case .invalidJSON:
             return "Edge 资料配置格式无效。"
         }
@@ -28,7 +32,8 @@ enum ProfileReader {
         do {
             data = try Data(contentsOf: localStateURL)
         } catch {
-            throw ProfileReaderError.localStateUnreadable
+            // 文件存在却被拒绝读取，通常是系统的「访问其他 App 的数据」保护。
+            throw isPermissionDenied(error) ? ProfileReaderError.accessDenied : ProfileReaderError.localStateUnreadable
         }
 
         guard
@@ -75,6 +80,13 @@ enum ProfileReader {
         }
     }
 
+    static func isPermissionDenied(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError { return true }
+        let candidates = [error, error.userInfo[NSUnderlyingErrorKey] as? NSError].compactMap { $0 }
+        return candidates.contains { $0.domain == NSPOSIXErrorDomain && ($0.code == Int(EPERM) || $0.code == Int(EACCES)) }
+    }
+
     private static func localAvatar(in directory: URL, fileName: String?) -> URL? {
         let root = directory.resolvingSymlinksInPath()
         for name in [fileName, "Edge Profile Picture.png"].compactMap({ $0 }) where !name.isEmpty {
@@ -103,5 +115,30 @@ enum ProfileReader {
             return (1, n, directory)
         }
         return (2, Int.max, directory)
+    }
+}
+
+/// macOS 的「访问其他 App 的数据」授权。首次读取 Edge 资料时系统会自动询问；
+/// 被拒绝后不会再问，需要清除本应用的记录后重新读取，或在「完全磁盘访问权限」中允许。
+enum EdgeDataAccess {
+    static let services = ["SystemPolicyAppData", "SystemPolicyAppDataDetailed"]
+    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+
+    /// 只清除本应用在这两项服务中的记录，下次读取时系统会重新弹出授权窗口。
+    static func resetDecision(bundleIdentifier: String = WindowDock.managerBundleIdentifier) -> Bool {
+        services.allSatisfy { service in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            task.arguments = ["reset", service, bundleIdentifier]
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            guard (try? task.run()) != nil else { return false }
+            task.waitUntilExit()
+            return task.terminationStatus == 0
+        }
+    }
+
+    static func openSettings() {
+        NSWorkspace.shared.open(settingsURL)
     }
 }
