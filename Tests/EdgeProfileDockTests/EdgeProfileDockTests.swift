@@ -246,4 +246,22 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertEqual(second.map(\.displayName), ["第二个资料"])
         XCTAssertEqual(ProfileReader.parseCount - before, 2)
     }
+
+    /// 被拒绝读取后记下，主线程据此不再重试；能读到后清除。
+    func testDeniedReadIsRememberedUntilReadable() throws {
+        let localState = directory.appendingPathComponent("Local State")
+        let json = #"{"profile":{"info_cache":{"Default":{"name":"资料"}}}}"#
+        try Data(json.utf8).write(to: localState, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: localState.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: localState.path) }
+
+        XCTAssertThrowsError(try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)) {
+            XCTAssertEqual($0 as? ProfileReaderError, .accessDenied)
+        }
+        XCTAssertTrue(ProfileReader.isAccessDenied(.edgeBeta))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: localState.path)
+        _ = try ProfileReader.loadProfiles(for: .edgeBeta, localStateURL: localState, userDataRoot: directory)
+        XCTAssertFalse(ProfileReader.isAccessDenied(.edgeBeta))
+    }
 }

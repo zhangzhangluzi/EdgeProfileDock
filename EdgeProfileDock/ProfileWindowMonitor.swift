@@ -49,8 +49,17 @@ final class ProfileWindowMonitor: ObservableObject {
     private var refreshWork: DispatchWorkItem?
     private var followUpsRemaining = 3
     private var showingFocusError = false
+    /// 首次读取资料完成、启动器列表就绪前收到的打开请求。
+    private var configured = false
+    private var waitingRequests: [Notification] = []
+    private var accessRecheckRunning = false
+    /// 资料暂时读不到（启动中或缺少授权）时，点击资料图标改为打开管理窗说明原因。
+    var onNeedsAttention: (() -> Void)?
 
     init() {
+        // 只对 Edge 应用对象设置的超时不会传给它的窗口和菜单（默认约 1.5 秒）。
+        // 在本进程全局设置，Edge 卡住时每次调用最多等半秒，管理窗和菜单不会跟着卡。
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(openProfileRequest(_:)), name: WindowDock.openProfileNotification,
             object: nil, suspensionBehavior: .deliverImmediately
@@ -81,6 +90,12 @@ final class ProfileWindowMonitor: ObservableObject {
         failed.removeAll()
         updateFailedCount()
         updateMonitoring()
+        if !configured {
+            configured = true
+            let waiting = waitingRequests
+            waitingRequests.removeAll()
+            waiting.forEach(openProfileRequest)
+        }
     }
 
     var activityDescription: String {
@@ -214,6 +229,7 @@ final class ProfileWindowMonitor: ObservableObject {
         var needsRecovery = false
         var needsFollowUp = false
         let browsers = Set(launchers.values.map(\.browser))
+        recheckDeniedAccess(browsers.filter(ProfileReader.isAccessDenied))
         for browser in EdgeBrowser.allCases {
             guard browsers.contains(browser),
                   let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
@@ -248,6 +264,22 @@ final class ProfileWindowMonitor: ObservableObject {
             }
         } else {
             followUpsRemaining = 3
+        }
+    }
+
+    /// 授权被拒绝时主线程不再读取资料。授权在系统设置中恢复后，由这里的后台读取发现。
+    private func recheckDeniedAccess(_ browsers: Set<EdgeBrowser>) {
+        guard !browsers.isEmpty, !accessRecheckRunning else { return }
+        accessRecheckRunning = true
+        Task { [weak self] in
+            let readable = await Task.detached(priority: .utility) {
+                browsers.filter { (try? ProfileReader.loadProfiles(for: $0)) != nil }
+            }.value
+            guard let self else { return }
+            self.accessRecheckRunning = false
+            guard !readable.isEmpty else { return }
+            readable.forEach { self.trackers[$0]?.reloadProfiles(forceWindowNames: true) }
+            if self.isEnabled { self.scheduleRefresh() }
         }
     }
 
@@ -333,15 +365,46 @@ final class ProfileWindowMonitor: ObservableObject {
     }
 
     @objc private func openProfileRequest(_ notification: Notification) {
-        guard let id = notification.object as? String, let launcher = launchers[id],
+        guard let id = notification.object as? String,
               let token = notification.userInfo?["request"] as? String, UUID(uuidString: token) != nil,
               let pid = notification.userInfo?["pid"] as? NSNumber,
               let sender = NSRunningApplication(processIdentifier: pid.int32Value), !sender.isTerminated,
-              sender.bundleIdentifier == id,
+              sender.bundleIdentifier == id else { return }
+        guard configured else {
+            // 首次读取资料（可能在等系统授权弹窗）完成后才知道有哪些启动器。
+            // 启动器最多等 3 秒回复，快到时间仍未就绪就打开管理窗说明原因。
+            waitingRequests.append(notification)
+            if waitingRequests.count == 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.answerWaitingRequests() }
+            }
+            return
+        }
+        guard let launcher = launchers[id],
               sender.bundleURL?.resolvingSymlinksInPath().path ==
                   URL(fileURLWithPath: launcher.appPath).resolvingSymlinksInPath().path else { return }
 
-        let result = openProfile(launcher, identifier: id)
+        let result: WindowDock.OpenResult
+        if ProfileReader.isAccessDenied(launcher.browser) {
+            // 管理窗中有授权说明和按钮，比启动器的错误提示更有用。
+            onNeedsAttention?()
+            result = .handled
+        } else {
+            result = openProfile(launcher, identifier: id)
+        }
+        reply(to: token, result)
+    }
+
+    private func answerWaitingRequests() {
+        guard !configured, !waitingRequests.isEmpty else { return }
+        let waiting = waitingRequests
+        waitingRequests.removeAll()
+        for notification in waiting {
+            if let token = notification.userInfo?["request"] as? String { reply(to: token, .handled) }
+        }
+        onNeedsAttention?()
+    }
+
+    private func reply(to token: String, _ result: WindowDock.OpenResult) {
         DistributedNotificationCenter.default().postNotificationName(
             WindowDock.openProfileReply, object: token, userInfo: ["result": result.rawValue], deliverImmediately: true
         )

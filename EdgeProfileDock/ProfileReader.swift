@@ -32,7 +32,16 @@ enum ProfileReader {
     /// 文件未变化时共用上一次的解析结果。
     private static let cacheLock = NSLock()
     private static var parsedCache: [String: (stamp: FileStamp, infoCache: [String: Any])] = [:]
+    private static var deniedBrowsers: Set<EdgeBrowser> = []
     private(set) static var parseCount = 0
+
+    /// 最近一次读取是否被「访问其他 App 的数据」保护拒绝。
+    /// 重新申请授权时，读取会一直等到用户在系统弹窗中做出选择，主线程据此避免读取。
+    static func isAccessDenied(_ browser: EdgeBrowser) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return deniedBrowsers.contains(browser)
+    }
 
     static func loadProfiles(for browser: EdgeBrowser) throws -> [EdgeProfile] {
         try loadProfiles(for: browser, localStateURL: browser.localStateURL, userDataRoot: browser.userDataRoot)
@@ -40,9 +49,17 @@ enum ProfileReader {
 
     static func loadProfiles(for browser: EdgeBrowser, localStateURL: URL, userDataRoot: URL) throws -> [EdgeProfile] {
         guard FileManager.default.fileExists(atPath: localStateURL.path) else {
+            recordAccess(denied: false, for: browser)
             throw ProfileReaderError.localStateMissing
         }
-        let infoCache = try parsedInfoCache(at: localStateURL)
+        let infoCache: [String: Any]
+        do {
+            infoCache = try parsedInfoCache(at: localStateURL)
+            recordAccess(denied: false, for: browser)
+        } catch {
+            recordAccess(denied: (error as? ProfileReaderError) == .accessDenied, for: browser)
+            throw error
+        }
 
         var profiles: [EdgeProfile] = []
         for (directory, value) in infoCache {
@@ -114,6 +131,12 @@ enum ProfileReader {
         }
         cacheLock.unlock()
         return infoCache
+    }
+
+    private static func recordAccess(denied: Bool, for browser: EdgeBrowser) {
+        cacheLock.lock()
+        if denied { deniedBrowsers.insert(browser) } else { deniedBrowsers.remove(browser) }
+        cacheLock.unlock()
     }
 
     private static func fileStamp(at url: URL) -> FileStamp? {

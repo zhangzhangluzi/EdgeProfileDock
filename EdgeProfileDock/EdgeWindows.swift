@@ -64,6 +64,9 @@ final class EdgeWindows {
     }
 
     func reloadProfiles(forceWindowNames: Bool = false) {
+        // 授权被拒绝后不在主线程重试：重新申请授权时，读取会卡到用户在系统弹窗中做出选择。
+        // 授权恢复由后台读取发现（见 ProfileWindowMonitor.recheckDeniedAccess）。
+        guard !ProfileReader.isAccessDenied(browser) else { return }
         let before = currentProfileStateStamp()
         guard let loaded = try? ProfileReader.loadProfiles(for: browser) else { return }
         let after = currentProfileStateStamp()

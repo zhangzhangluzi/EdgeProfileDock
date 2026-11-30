@@ -34,6 +34,13 @@ final class EdgeProfileDockApp: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.windowMonitor.onNeedsAttention = { [weak self] in
+            guard let self else { return }
+            self.showManager()
+            // 启动器已把前台让给浏览器，管理窗不一定能取得前台，至少显示在最前。
+            self.managerWindow?.orderFrontRegardless()
+            self.logger.info("资料暂时读不到，已打开管理窗说明原因")
+        }
         model.bootstrap()
         NSApp.mainMenu = Self.mainMenu()
         applyAppearance(model.appearance)
