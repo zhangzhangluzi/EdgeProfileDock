@@ -57,6 +57,48 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertEqual(LauncherBuilder.launcherURL(for: renamed, in: directory).path, existing.path)
     }
 
+    func testRuntimeUpgradeKeepsPinnedBundleAndArtwork() throws {
+        let launcher = CreatedLauncher(
+            browser: .edge, profileDirectory: "Default", displayName: "资料",
+            appPath: directory.appendingPathComponent("Edge Profile - 资料.app").path, createdAt: Date()
+        )
+        let app = URL(fileURLWithPath: launcher.appPath)
+        let contents = app.appendingPathComponent("Contents")
+        let resources = contents.appendingPathComponent("Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let infoURL = contents.appendingPathComponent("Info.plist")
+        let iconURL = resources.appendingPathComponent("AppIcon.icns")
+        let icon = Data("original artwork".utf8)
+        try icon.write(to: iconURL)
+        let identifier = "com.local.EdgeProfileDock.launcher.edge.Default"
+        let info: [String: Any] = [
+            "CFBundleIdentifier": identifier, "CFBundleExecutable": "EdgeProfileLauncher",
+            "CFBundlePackageType": "APPL", "CFBundleVersion": "6", "LSUIElement": true,
+            "EPDOwner": "EdgeProfileDock", "EPDBrowser": "edge", "EPDProfileDirectory": "Default",
+            "EPDWrapperStyle": "window-dock"
+        ]
+        let original = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try original.write(to: infoURL)
+        let identity = try FileManager.default.attributesOfItem(atPath: app.path)[.systemFileNumber] as? NSNumber
+        XCTAssertNotNil(identity)
+        let stub = URL(fileURLWithPath: "/usr/bin/true")
+        let invalid = LauncherBuilder.Runtime(launcher: stub, appKit: directory.appendingPathComponent("missing"))
+        XCTAssertThrowsError(try LauncherBuilder.upgradeRuntime(for: launcher, using: invalid, in: directory))
+        XCTAssertEqual(try Data(contentsOf: infoURL), original)
+        XCTAssertEqual(try Data(contentsOf: iconURL), icon)
+
+        let runtime = LauncherBuilder.Runtime(launcher: stub, appKit: URL(fileURLWithPath: "/usr/bin/false"))
+        try LauncherBuilder.upgradeRuntime(for: launcher, using: runtime, in: directory)
+        let updated = try XCTUnwrap(NSDictionary(contentsOf: infoURL))
+        XCTAssertEqual(updated["CFBundleIdentifier"] as? String, identifier)
+        XCTAssertEqual(updated["CFBundleVersion"] as? String, "7")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: app.path)[.systemFileNumber] as? NSNumber, identity)
+        XCTAssertEqual(try Data(contentsOf: iconURL), icon)
+        let framework = contents.appendingPathComponent("Frameworks/LauncherAppKit.dylib")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: framework.path))
+        try LauncherBuilder.upgradeRuntime(for: launcher, using: invalid, in: directory)
+    }
+
     func testForeignAndAlreadyOccupiedPathsAreNeverSelected() throws {
         let person = profile("资料", directory: "Profile 1")
         let preferred = LauncherBuilder.launcherURL(for: person, in: directory)

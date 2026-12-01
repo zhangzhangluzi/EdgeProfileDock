@@ -59,7 +59,9 @@ final class AppModel: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         refreshBrowsers()
-        refreshCreated()
+        let launchers = ManifestStore.load()
+        LauncherBuilder.upgradeRuntimes(for: launchers)
+        applyCreated(launchers)
         refreshProfiles()
     }
 
@@ -212,7 +214,11 @@ final class AppModel: ObservableObject {
     }
 
     func refreshCreated() {
-        createdLaunchers = ManifestStore.load()
+        applyCreated(ManifestStore.load())
+    }
+
+    private func applyCreated(_ launchers: [CreatedLauncher]) {
+        createdLaunchers = launchers
         selectedLauncherIDs = selectedLauncherIDs.intersection(Set(createdLaunchers.map(\.id)))
         windowMonitor.configure(createdLaunchers)
     }

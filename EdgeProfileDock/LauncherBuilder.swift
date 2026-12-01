@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OSLog
 
 enum LauncherBuilderError: LocalizedError {
     case applicationsNotWritable
@@ -25,26 +26,34 @@ enum LauncherBuilderError: LocalizedError {
 }
 
 enum LauncherBuilder {
+    struct Runtime {
+        let launcher: URL
+        let appKit: URL
+    }
+
+    private static let runtimeVersion = 7
+    private static let executableName = "EdgeProfileLauncher"
+    private static let libraryName = "LauncherAppKit.dylib"
+
     static var applicationsDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
     }
 
     /// 优先使用 App 内的启动器内核。
-    static func stubBinaryURL() -> URL? {
-        let candidates: [URL] = [
-            Bundle.main.resourceURL?
-                .appendingPathComponent("LauncherStub"),
-            Bundle.main.bundleURL
-                .deletingLastPathComponent()
-                .appendingPathComponent("LauncherStub"),
+    private static func bundledRuntime() -> Runtime? {
+        let directories: [URL] = [
+            Bundle.main.resourceURL,
+            Bundle.main.bundleURL.deletingLastPathComponent(),
             URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("EdgeProfileDock/build/LauncherStub")
+                .appendingPathComponent("EdgeProfileDock/build")
         ].compactMap { $0 }
 
         let fm = FileManager.default
-        for url in candidates {
-            if fm.isExecutableFile(atPath: url.path) {
-                return url
+        for directory in directories {
+            let launcher = directory.appendingPathComponent("LauncherStub")
+            let appKit = directory.appendingPathComponent(libraryName)
+            if fm.isExecutableFile(atPath: launcher.path), fm.isReadableFile(atPath: appKit.path) {
+                return Runtime(launcher: launcher, appKit: appKit)
             }
         }
         return nil
@@ -112,7 +121,7 @@ enum LauncherBuilder {
         guard fm.fileExists(atPath: profile.browser.appPath) else {
             throw LauncherBuilderError.browserMissing(profile.browser)
         }
-        guard let stubSource = stubBinaryURL() else {
+        guard let runtime = bundledRuntime() else {
             throw LauncherBuilderError.stubMissing
         }
 
@@ -126,15 +135,9 @@ enum LauncherBuilder {
         defer { try? fm.removeItem(at: stagingDirectory) }
         let stagedApp = stagingDirectory.appendingPathComponent(appURL.lastPathComponent)
         let contents = stagedApp.appendingPathComponent("Contents")
-        let macos = contents.appendingPathComponent("MacOS")
         let resources = contents.appendingPathComponent("Resources")
-        try fm.createDirectory(at: macos, withIntermediateDirectories: true)
         try fm.createDirectory(at: resources, withIntermediateDirectories: true)
-
-        let execName = "EdgeProfileLauncher"
-        let execURL = macos.appendingPathComponent(execName)
-        try fm.copyItem(at: stubSource, to: execURL)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+        try installRuntime(runtime, into: contents)
 
         let baseDisplay = "Edge Profile - \(sanitizeFileName(profile.displayName))"
         let fileName = appURL.deletingPathExtension().lastPathComponent
@@ -145,14 +148,14 @@ enum LauncherBuilder {
         let info: [String: Any] = [
             "CFBundleDevelopmentRegion": "zh-Hans",
             "CFBundleDisplayName": display,
-            "CFBundleExecutable": execName,
+            "CFBundleExecutable": executableName,
             "CFBundleIconFile": "AppIcon",
             "CFBundleIdentifier": bundleID,
             "CFBundleInfoDictionaryVersion": "6.0",
             "CFBundleName": display,
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "6",
+            "CFBundleVersion": String(runtimeVersion),
             "LSMinimumSystemVersion": "14.0",
             "LSUIElement": true,
             "NSHighResolutionCapable": true,
@@ -165,20 +168,14 @@ enum LauncherBuilder {
             "EPDIconSource": usedAvatar ? "local-avatar" : "initial"
         ]
 
-        let infoURL = contents.appendingPathComponent("Info.plist")
-        let plistData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-        try plistData.write(to: infoURL, options: .atomic)
-        try "APPL????".write(to: contents.appendingPathComponent("PkgInfo"), atomically: true, encoding: .utf8)
-
+        try writeInfo(info, into: contents)
         try sealBundle(at: stagedApp)
 
         if fm.fileExists(atPath: appURL.path) {
             guard let info = ownedLauncherInfo(at: appURL), belongsToProfile(info, profile: profile) else {
                 throw LauncherBuilderError.writeFailed("目标位置已被占用，请重试。")
             }
-            // 保留外层 App 的文件标识，程序坞的固定引用才能继续指向它。
-            let installedContents = appURL.appendingPathComponent("Contents", isDirectory: true)
-            _ = try fm.replaceItemAt(installedContents, withItemAt: contents, options: .usingNewMetadataOnly)
+            try replaceContents(at: appURL, with: contents)
         } else {
             try fm.moveItem(at: stagedApp, to: appURL)
         }
@@ -195,14 +192,83 @@ enum LauncherBuilder {
     }
 
     static func windowDockIdentifier(for launcher: CreatedLauncher) -> String? {
+        windowDockInfo(for: launcher, in: applicationsDirectory)?["CFBundleIdentifier"] as? String
+    }
+
+    private static func windowDockInfo(for launcher: CreatedLauncher, in directory: URL) -> NSDictionary? {
         let url = URL(fileURLWithPath: launcher.appPath)
         let identifier = bundleIdentifier(browser: launcher.browser, directory: launcher.profileDirectory)
-        guard let info = ownedLauncherInfo(at: url),
+        guard let info = ownedLauncherInfo(at: url, in: directory),
               info["EPDWrapperStyle"] as? String == WindowDock.style,
               info["EPDBrowser"] as? String == launcher.browser.rawValue,
               info["EPDProfileDirectory"] as? String == launcher.profileDirectory,
               info["CFBundleIdentifier"] as? String == identifier else { return nil }
-        return identifier
+        return info
+    }
+
+    static func upgradeRuntimes(for launchers: [CreatedLauncher]) {
+        guard !launchers.isEmpty, let runtime = bundledRuntime() else { return }
+        for launcher in launchers {
+            do {
+                try upgradeRuntime(for: launcher, using: runtime)
+            } catch {
+                Logger(subsystem: WindowDock.managerBundleIdentifier, category: "Launcher")
+                    .error("更新资料启动器失败：\(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    static func upgradeRuntime(for launcher: CreatedLauncher, using runtime: Runtime, in directory: URL = applicationsDirectory) throws {
+        guard let original = windowDockInfo(for: launcher, in: directory) as? [String: Any],
+              let version = (original["CFBundleVersion"] as? String).flatMap(Int.init),
+              version < runtimeVersion,
+              original["CFBundleExecutable"] as? String == executableName else { return }
+
+        let fm = FileManager.default
+        let app = URL(fileURLWithPath: launcher.appPath)
+        let icon = app.appendingPathComponent("Contents/Resources/AppIcon.icns")
+        let iconValues = try icon.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard iconValues.isRegularFile == true, iconValues.isSymbolicLink == false else { return }
+
+        let stage = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
+        defer { try? fm.removeItem(at: stage) }
+        let stagedApp = stage.appendingPathComponent(app.lastPathComponent)
+        let contents = stagedApp.appendingPathComponent("Contents")
+        let resources = contents.appendingPathComponent("Resources")
+        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+        try fm.copyItem(at: icon, to: resources.appendingPathComponent("AppIcon.icns"))
+        try installRuntime(runtime, into: contents)
+        var info = original
+        info["CFBundleVersion"] = String(runtimeVersion)
+        try writeInfo(info, into: contents)
+        try sealBundle(at: stagedApp)
+
+        guard windowDockInfo(for: launcher, in: directory)?.isEqual(to: original) == true else { return }
+        try replaceContents(at: app, with: contents)
+    }
+
+    private static func installRuntime(_ runtime: Runtime, into contents: URL) throws {
+        let fm = FileManager.default
+        let macOS = contents.appendingPathComponent("MacOS")
+        let frameworks = contents.appendingPathComponent("Frameworks")
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: frameworks, withIntermediateDirectories: true)
+        let executable = macOS.appendingPathComponent(executableName)
+        try fm.copyItem(at: runtime.launcher, to: executable)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try fm.copyItem(at: runtime.appKit, to: frameworks.appendingPathComponent(libraryName))
+    }
+
+    private static func writeInfo(_ info: [String: Any], into contents: URL) throws {
+        let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
+        try "APPL????".write(to: contents.appendingPathComponent("PkgInfo"), atomically: true, encoding: .utf8)
+    }
+
+    private static func replaceContents(at app: URL, with stagedContents: URL) throws {
+        // 保留外层 App 的文件标识，程序坞的固定引用才能继续指向它。
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        _ = try FileManager.default.replaceItemAt(contents, withItemAt: stagedContents, options: .usingNewMetadataOnly)
     }
 
     static func sealBundle(at url: URL) throws {
