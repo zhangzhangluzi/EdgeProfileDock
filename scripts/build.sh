@@ -8,30 +8,22 @@ APP_NAME="EdgeProfileDock"
 BUILD_DIR="$ROOT/build"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 STUB_OUT="$BUILD_DIR/LauncherStub"
-APPKIT_OUT="$BUILD_DIR/LauncherAppKit.dylib"
 mkdir -p "$BUILD_DIR"
 PACKAGE_STAGE="$(mktemp -d "$BUILD_DIR/.package.XXXXXXXX")"
 trap 'find "$PACKAGE_STAGE" -depth -delete' EXIT
 SWIFT_SCRATCH="$PACKAGE_STAGE/swift"
 STAGED_STUB="$PACKAGE_STAGE/LauncherStub"
-STAGED_APPKIT="$PACKAGE_STAGE/LauncherAppKit.dylib"
 COMPILER_TMP="$PACKAGE_STAGE/tmp"
 mkdir -p "$COMPILER_TMP"
 
 echo "==> compile LauncherStub"
-TMPDIR="$COMPILER_TMP" xcrun clang -Os -fblocks -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
-  -target arm64-apple-macos14 -isysroot "$(xcrun --show-sdk-path)" \
-  -framework Carbon -framework CoreFoundation \
-  -o "$STAGED_STUB" "$ROOT/LauncherStub/main.c"
-
-echo "==> compile LauncherAppKit"
-TMPDIR="$COMPILER_TMP" swiftc -O -emit-library -module-name LauncherAppKit -framework AppKit -framework Foundation \
+TMPDIR="$COMPILER_TMP" swiftc -O -framework AppKit -framework Foundation \
   -target arm64-apple-macos14 \
   -sdk "$(xcrun --show-sdk-path)" \
   -module-cache-path "$PACKAGE_STAGE/ModuleCache" \
-  -Xlinker -install_name -Xlinker @rpath/LauncherAppKit.dylib \
-  -o "$STAGED_APPKIT" \
+  -o "$STAGED_STUB" \
   "$ROOT/LauncherStub/main.swift" "$ROOT/EdgeProfileDock/Models.swift"
+chmod +x "$STAGED_STUB"
 
 echo "==> swift build (release) EdgeProfileDock"
 TMPDIR="$COMPILER_TMP" swift build --scratch-path "$SWIFT_SCRATCH" -c release --product "$APP_NAME"
@@ -51,7 +43,6 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 /usr/bin/strip -S -o "$MACOS_DIR/$APP_NAME" "$BIN"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$STAGED_STUB" "$RESOURCES_DIR/LauncherStub"
-cp "$STAGED_APPKIT" "$RESOURCES_DIR/LauncherAppKit.dylib"
 chmod +x "$RESOURCES_DIR/LauncherStub"
 cp "$ROOT/EdgeProfileDock/Info.plist" "$CONTENTS/Info.plist"
 cp "$ROOT/EdgeProfileDock/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
@@ -64,7 +55,6 @@ rm -rf "$APP_DIR"
 mv "$STAGED_APP" "$APP_DIR"
 mv "$PACKAGE_STAGE/$APP_NAME.zip" "$ZIP_PATH"
 mv "$STAGED_STUB" "$STUB_OUT"
-mv "$STAGED_APPKIT" "$APPKIT_OUT"
 
 echo "==> build installer"
 bash "$ROOT/scripts/build_installer.sh" "$APP_DIR" "$BUILD_DIR/$APP_NAME-$VERSION.pkg"

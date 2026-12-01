@@ -144,13 +144,10 @@ final class StubApp: NSObject, NSApplicationDelegate {
     }
 }
 
-@_cdecl("EPDRunAppKitLauncher")
-public func runAppKitLauncher() {
-    MainActor.assumeIsolated {
-        let app = NSApplication.shared
-        let delegate = StubApp()
-        app.delegate = delegate
-        app.setActivationPolicy(.accessory)
-        withExtendedLifetime(delegate) { app.run() }
-    }
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = StubApp()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { app.run() }
 }

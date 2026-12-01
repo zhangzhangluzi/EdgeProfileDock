@@ -26,21 +26,15 @@ enum LauncherBuilderError: LocalizedError {
 }
 
 enum LauncherBuilder {
-    struct Runtime {
-        let launcher: URL
-        let appKit: URL
-    }
-
-    private static let runtimeVersion = 7
+    private static let runtimeVersion = 8
     private static let executableName = "EdgeProfileLauncher"
-    private static let libraryName = "LauncherAppKit.dylib"
 
     static var applicationsDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
     }
 
     /// 优先使用 App 内的启动器内核。
-    private static func bundledRuntime() -> Runtime? {
+    private static func bundledStub() -> URL? {
         let directories: [URL] = [
             Bundle.main.resourceURL,
             Bundle.main.bundleURL.deletingLastPathComponent(),
@@ -50,10 +44,9 @@ enum LauncherBuilder {
 
         let fm = FileManager.default
         for directory in directories {
-            let launcher = directory.appendingPathComponent("LauncherStub")
-            let appKit = directory.appendingPathComponent(libraryName)
-            if fm.isExecutableFile(atPath: launcher.path), fm.isReadableFile(atPath: appKit.path) {
-                return Runtime(launcher: launcher, appKit: appKit)
+            let stub = directory.appendingPathComponent("LauncherStub")
+            if fm.isExecutableFile(atPath: stub.path) {
+                return stub
             }
         }
         return nil
@@ -121,7 +114,7 @@ enum LauncherBuilder {
         guard fm.fileExists(atPath: profile.browser.appPath) else {
             throw LauncherBuilderError.browserMissing(profile.browser)
         }
-        guard let runtime = bundledRuntime() else {
+        guard let stub = bundledStub() else {
             throw LauncherBuilderError.stubMissing
         }
 
@@ -137,7 +130,7 @@ enum LauncherBuilder {
         let contents = stagedApp.appendingPathComponent("Contents")
         let resources = contents.appendingPathComponent("Resources")
         try fm.createDirectory(at: resources, withIntermediateDirectories: true)
-        try installRuntime(runtime, into: contents)
+        try installStub(stub, into: contents)
 
         let baseDisplay = "Edge Profile - \(sanitizeFileName(profile.displayName))"
         let fileName = appURL.deletingPathExtension().lastPathComponent
@@ -207,10 +200,10 @@ enum LauncherBuilder {
     }
 
     static func upgradeRuntimes(for launchers: [CreatedLauncher]) {
-        guard !launchers.isEmpty, let runtime = bundledRuntime() else { return }
+        guard !launchers.isEmpty, let stub = bundledStub() else { return }
         for launcher in launchers {
             do {
-                try upgradeRuntime(for: launcher, using: runtime)
+                try upgradeRuntime(for: launcher, using: stub)
             } catch {
                 Logger(subsystem: WindowDock.managerBundleIdentifier, category: "Launcher")
                     .error("更新资料启动器失败：\(error.localizedDescription, privacy: .private)")
@@ -218,7 +211,7 @@ enum LauncherBuilder {
         }
     }
 
-    static func upgradeRuntime(for launcher: CreatedLauncher, using runtime: Runtime, in directory: URL = applicationsDirectory) throws {
+    static func upgradeRuntime(for launcher: CreatedLauncher, using stub: URL, in directory: URL = applicationsDirectory) throws {
         guard let original = windowDockInfo(for: launcher, in: directory) as? [String: Any],
               let version = (original["CFBundleVersion"] as? String).flatMap(Int.init),
               version < runtimeVersion,
@@ -237,7 +230,7 @@ enum LauncherBuilder {
         let resources = contents.appendingPathComponent("Resources")
         try fm.createDirectory(at: resources, withIntermediateDirectories: true)
         try fm.copyItem(at: icon, to: resources.appendingPathComponent("AppIcon.icns"))
-        try installRuntime(runtime, into: contents)
+        try installStub(stub, into: contents)
         var info = original
         info["CFBundleVersion"] = String(runtimeVersion)
         try writeInfo(info, into: contents)
@@ -247,16 +240,13 @@ enum LauncherBuilder {
         try replaceContents(at: app, with: contents)
     }
 
-    private static func installRuntime(_ runtime: Runtime, into contents: URL) throws {
+    private static func installStub(_ stub: URL, into contents: URL) throws {
         let fm = FileManager.default
         let macOS = contents.appendingPathComponent("MacOS")
-        let frameworks = contents.appendingPathComponent("Frameworks")
         try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
-        try fm.createDirectory(at: frameworks, withIntermediateDirectories: true)
         let executable = macOS.appendingPathComponent(executableName)
-        try fm.copyItem(at: runtime.launcher, to: executable)
+        try fm.copyItem(at: stub, to: executable)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        try fm.copyItem(at: runtime.appKit, to: frameworks.appendingPathComponent(libraryName))
     }
 
     private static func writeInfo(_ info: [String: Any], into contents: URL) throws {
