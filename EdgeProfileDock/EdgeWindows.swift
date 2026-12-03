@@ -36,6 +36,7 @@ final class EdgeWindows: @unchecked Sendable {
         var profileName: String?
         var observesDestruction = false
         var nameLookups = 0
+        var nextNameLookup: TimeInterval = 0
         var onCurrentSpace = true
     }
 
@@ -45,6 +46,7 @@ final class EdgeWindows: @unchecked Sendable {
     }
 
     private static let maxNameLookups = 4
+    private static let nameLookupCooldown: TimeInterval = 30
 
     let application: NSRunningApplication
     // 窗口缓存、AX 对象和所有同步 AX 调用都归这个队列。
@@ -127,6 +129,7 @@ final class EdgeWindows: @unchecked Sendable {
         for index in windows.indices where windows[index].onCurrentSpace {
             windows[index].profileName = nil
             windows[index].nameLookups = 0
+            windows[index].nextNameLookup = 0
         }
     }
 
@@ -146,13 +149,16 @@ final class EdgeWindows: @unchecked Sendable {
         }
     }
 
-    private func byProfileDirectory(using budget: WindowQueryBudget) throws -> [String: [AXUIElement]]? {
+    private func byProfileDirectory(
+        using budget: WindowQueryBudget, refreshUnresolved: Bool = false
+    ) throws -> [String: [AXUIElement]]? {
         try startObserving(using: budget)
         if !observesCreation {
             observesCreation = try observe(kAXWindowCreatedNotification, on: element, using: budget)
         }
         guard let live: [AXUIElement] = try attribute(element, kAXWindowsAttribute, using: budget) else { return nil }
         needsFollowUp = false
+        let now = ProcessInfo.processInfo.systemUptime
         var visible: [TrackedWindow] = []
         var enumerated = false
         defer {
@@ -174,9 +180,11 @@ final class EdgeWindows: @unchecked Sendable {
             }
             var window = previous ?? TrackedWindow(element: element)
             window.onCurrentSpace = true
-            // 单个窗口异常时，重试仍消耗它的查找次数，其他窗口可以在后续扫描中得到处理。
-            if window.profileName == nil && window.nameLookups < Self.maxNameLookups {
-                window.nameLookups += 1
+            // 快速重试耗尽后，沿用已有扫描低频补读。点击资料时立即重新尝试。
+            if window.profileName == nil,
+               refreshUnresolved || window.nameLookups < Self.maxNameLookups || now >= window.nextNameLookup {
+                window.nameLookups = min(window.nameLookups + 1, Self.maxNameLookups)
+                window.nextNameLookup = now + Self.nameLookupCooldown
                 do {
                     window.profileName = try profileName(in: element, using: budget)
                 } catch {
@@ -264,7 +272,7 @@ final class EdgeWindows: @unchecked Sendable {
         if let target = lastMapping[directory]?.first, try focus(target, using: budget) {
             return .handled
         }
-        guard let mapping = try byProfileDirectory(using: budget) else { return .unavailable }
+        guard let mapping = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return .unavailable }
         if let target = mapping[directory]?.first {
             return try focus(target, using: budget) ? .handled : .unavailable
         }
