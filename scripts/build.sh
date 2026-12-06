@@ -22,7 +22,7 @@ TMPDIR="$COMPILER_TMP" swiftc -O -framework AppKit -framework Foundation \
   -sdk "$(xcrun --show-sdk-path)" \
   -module-cache-path "$PACKAGE_STAGE/ModuleCache" \
   -o "$STAGED_STUB" \
-  "$ROOT/LauncherStub/main.swift" "$ROOT/EdgeProfileDock/Models.swift"
+  "$ROOT/LauncherStub/main.swift" "$ROOT/EdgeProfileDock/Models.swift" "$ROOT/EdgeProfileDock/ProfileQuitChannel.swift"
 chmod +x "$STAGED_STUB"
 
 echo "==> swift build (release) EdgeProfileDock"

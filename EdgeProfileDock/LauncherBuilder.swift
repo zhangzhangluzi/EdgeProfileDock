@@ -26,7 +26,7 @@ enum LauncherBuilderError: LocalizedError {
 }
 
 enum LauncherBuilder {
-    private static let runtimeVersion = 8
+    private static let runtimeVersion = 9
     private static let executableName = "EdgeProfileLauncher"
 
     static var applicationsDirectory: URL {

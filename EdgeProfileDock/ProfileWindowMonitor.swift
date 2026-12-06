@@ -58,13 +58,18 @@ final class ProfileWindowMonitor: ObservableObject {
     private var profileReadsSuspended = false
     private var trackers: [EdgeBrowser: EdgeWindows] = [:]
     private var snapshots: [EdgeBrowser: Set<String>] = [:]
-    private var scanning: Set<EdgeBrowser> = []
+    private var scanning: [EdgeBrowser: UUID] = [:]
     private var rescan: Set<EdgeBrowser> = []
     private var recovering: Set<EdgeBrowser> = []
     private var followingUp: Set<EdgeBrowser> = []
     private var desired: Set<String> = []
     private var running: [String: NSRunningApplication] = [:]
     private var pending: Set<String> = []
+    private var closing: Set<String> = []
+    private lazy var quitServer = ProfileQuitServer { [weak self] pid, reply in
+        guard let self else { reply(.unavailable); return }
+        self.closeProfileRequest(from: pid, reply: reply)
+    }
     private var failed: [String: LauncherRetryState] = [:]
     private var timer: Timer?
     private(set) var isObservingEvents = false
@@ -301,14 +306,17 @@ final class ProfileWindowMonitor: ObservableObject {
             if profileResults[browser] == nil { loadProfiles(for: browser) }
             guard case .success(let profiles) = profileResults[browser] else { continue }
             let tracker = tracker(for: browser, application: app)
-            guard scanning.insert(browser).inserted else {
+            guard scanning[browser] == nil else {
                 rescan.insert(browser)
                 continue
             }
+            let scan = UUID()
+            scanning[browser] = scan
             Task { [weak self] in
                 let result = await tracker.scan(profiles: profiles)
-                guard let self, self.isEnabled, self.trackers[browser] === tracker else { return }
-                self.scanning.remove(browser)
+                guard let self, self.isEnabled, self.trackers[browser] === tracker,
+                      self.scanning[browser] == scan else { return }
+                self.scanning.removeValue(forKey: browser)
                 if case .failure(.accessibilityRequired) = result {
                     self.updateAccessibility(false)
                     return
@@ -370,7 +378,7 @@ final class ProfileWindowMonitor: ObservableObject {
         unrecognizedProfileRefreshes.removeValue(forKey: browser)
         trackers.removeValue(forKey: browser)
         snapshots.removeValue(forKey: browser)
-        scanning.remove(browser)
+        scanning.removeValue(forKey: browser)
         rescan.remove(browser)
         recovering.remove(browser)
         followingUp.remove(browser)
@@ -397,13 +405,14 @@ final class ProfileWindowMonitor: ObservableObject {
         failed = failed.filter { ids.contains($0.key) }
         updateFailedCount()
         for (id, app) in running where app.isTerminated || !ids.contains(id) {
+            if closing.contains(id), !app.isTerminated { continue }
             if !app.isTerminated { app.terminate() }
             running.removeValue(forKey: id)
         }
         updateDisplayedCount()
 
         var waitingForLauncher = false
-        for id in ids where running[id] == nil && !pending.contains(id) {
+        for id in ids where running[id] == nil && !pending.contains(id) && !closing.contains(id) {
             if let retry = failed[id], !retry.canRetry(at: ProcessInfo.processInfo.systemUptime) {
                 waitingForLauncher = waitingForLauncher || !retry.exhausted
                 continue
@@ -419,6 +428,7 @@ final class ProfileWindowMonitor: ObservableObject {
             configuration.addsToRecentItems = false
             configuration.promptsUserIfNeeded = false
             configuration.arguments = [WindowDock.monitorArgument, String(ProcessInfo.processInfo.processIdentifier)]
+            if let path = quitServer?.path { configuration.arguments.append(path) }
             pending.insert(id)
             NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] app, error in
                 Task { @MainActor [weak self] in
@@ -453,6 +463,45 @@ final class ProfileWindowMonitor: ObservableObject {
     private func updateFailedCount() {
         let count = failed.values.filter(\.exhausted).count
         if failedCount != count { failedCount = count }
+    }
+
+    private func closeProfileRequest(from pid: pid_t, reply: @escaping (ProfileQuitResult) -> Void) {
+        // 通过套接字的系统进程凭据查找本次运行的头像，关窗目标由管理工具决定。
+        guard isEnabled,
+              let id = running.first(where: { $0.value.processIdentifier == pid && !$0.value.isTerminated })?.key,
+              let launcher = launchers[id], !closing.contains(id) else {
+            reply(.unavailable)
+            return
+        }
+        guard hasAccessibility else { reply(.accessibilityRequired); return }
+        let browser = launcher.browser
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
+            .first(where: { !$0.isTerminated }) else {
+            reply(.closed)
+            return
+        }
+        guard case .success(let profiles) = profileResults[browser] else { reply(.unavailable); return }
+
+        let tracker = tracker(for: browser, application: app)
+        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        closing.insert(id)
+        Task { [weak self] in
+            let result = await tracker.close(launcher.profileDirectory, profiles: profiles, deadline: deadline)
+            if let self {
+                self.closing.remove(id)
+                if self.trackers[browser] === tracker {
+                    if result == .closed {
+                        self.snapshots[browser]?.remove(launcher.profileDirectory)
+                        // 关闭前启动的扫描无法反映本次关窗。
+                        self.scanning.removeValue(forKey: browser)
+                    } else if result == .accessibilityRequired {
+                        self.updateAccessibility(false)
+                    }
+                }
+                if self.isEnabled { self.scheduleRefresh() } else { self.reconcile([]) }
+            }
+            reply(result)
+        }
     }
 
     @objc private func openProfileRequest(_ notification: Notification) {

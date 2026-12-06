@@ -20,6 +20,7 @@
 		B1010000000000000000001 /* EdgeWindows.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1010000000000000000001 /* EdgeWindows.swift */; };
 		B1011000000000000000001 /* ProfileWindowMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1011000000000000000001 /* ProfileWindowMonitor.swift */; };
 		B1012000000000000000001 /* ProfileArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1012000000000000000001 /* ProfileArtwork.swift */; };
+		B1013000000000000000001 /* ProfileQuitChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1013000000000000000001 /* ProfileQuitChannel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -36,6 +37,7 @@
 		A1010000000000000000001 /* EdgeWindows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeWindows.swift; sourceTree = "<group>"; };
 		A1011000000000000000001 /* ProfileWindowMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileWindowMonitor.swift; sourceTree = "<group>"; };
 		A1012000000000000000001 /* ProfileArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileArtwork.swift; sourceTree = "<group>"; };
+		A1013000000000000000001 /* ProfileQuitChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileQuitChannel.swift; sourceTree = "<group>"; };
 		C1000000000000000000016 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C1000000000000000000006 /* EdgeProfileDock.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EdgeProfileDock.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -75,6 +77,7 @@
 				A1010000000000000000001 /* EdgeWindows.swift */,
 				A1011000000000000000001 /* ProfileWindowMonitor.swift */,
 				A1012000000000000000001 /* ProfileArtwork.swift */,
+				A1013000000000000000001 /* ProfileQuitChannel.swift */,
 				C1000000000000000000016 /* Info.plist */,
 			);
 			path = EdgeProfileDock;
@@ -165,6 +168,7 @@
 				B1010000000000000000001 /* EdgeWindows.swift in Sources */,
 				B1011000000000000000001 /* ProfileWindowMonitor.swift in Sources */,
 				B1012000000000000000001 /* ProfileArtwork.swift in Sources */,
+				B1013000000000000000001 /* ProfileQuitChannel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

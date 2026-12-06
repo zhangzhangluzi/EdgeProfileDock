@@ -1,10 +1,13 @@
 import AppKit
+import Carbon
 import Foundation
 
 @MainActor
 final class StubApp: NSObject, NSApplicationDelegate {
     private var managerExit: DispatchSourceProcess?
     private var replyTimeout: DispatchWorkItem?
+    private var quitEndpoint: (path: String, managerPID: pid_t)?
+    private var quittingProfile = false
     private var browser: EdgeBrowser {
         EdgeBrowser(rawValue: Bundle.main.object(forInfoDictionaryKey: "EPDBrowser") as? String ?? "") ?? .edge
     }
@@ -16,6 +19,9 @@ final class StubApp: NSObject, NSApplicationDelegate {
                let manager = NSRunningApplication(processIdentifier: pid),
                !manager.isTerminated, manager.bundleIdentifier == WindowDock.managerBundleIdentifier,
                Bundle.main.object(forInfoDictionaryKey: "EPDWrapperStyle") as? String == WindowDock.style {
+                if let path = arguments.dropFirst(index + 2).first {
+                    quitEndpoint = (path, pid)
+                }
                 showDockTile(untilExitOf: manager)
             } else {
                 NSApp.terminate(nil)
@@ -27,7 +33,7 @@ final class StubApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard managerExit != nil, let identifier = Bundle.main.bundleIdentifier else { return false }
+        guard !quittingProfile, managerExit != nil, let identifier = Bundle.main.bundleIdentifier else { return false }
         if let application = runningBrowser {
             NSApp.yieldActivation(to: application)
         }
@@ -35,6 +41,44 @@ final class StubApp: NSObject, NSApplicationDelegate {
             WindowDock.focusNotification, object: identifier, userInfo: nil, deliverImmediately: true
         )
         return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard managerExit != nil, isDockQuit else { return .terminateNow }
+        guard !quittingProfile else { return .terminateLater }
+        quittingProfile = true
+        let endpoint = quitEndpoint
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = endpoint.map { ProfileQuitChannel.request(at: $0.path, from: $0.managerPID) } ?? .unavailable
+            DispatchQueue.main.async { [weak self] in self?.finishProfileQuit(result) }
+        }
+        return .terminateLater
+    }
+
+    private var isDockQuit: Bool {
+        let quitReason = AEKeyword(0x7768793f) // keyAEQuitReason, 'why?'
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication),
+              event.paramDescriptor(forKeyword: quitReason) == nil,
+              let pid = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value,
+              let dock = NSRunningApplication(processIdentifier: pid) else { return false }
+        return dock.bundleIdentifier == "com.apple.dock" && dock.bundleURL?.path == "/System/Library/CoreServices/Dock.app"
+    }
+
+    private func finishProfileQuit(_ result: ProfileQuitResult) {
+        quittingProfile = false
+        NSApp.reply(toApplicationShouldTerminate: result == .closed)
+        switch result {
+        case .closed:
+            break
+        case .accessibilityRequired:
+            presentError("无法退出资料", "请在系统设置中为 EdgeProfileDock 开启辅助功能权限，再试一次。")
+        case .unavailable:
+            presentError("无法退出资料", "无法确认该资料的窗口。请打开 EdgeProfileDock 刷新资料后重试。")
+        case .stillOpen:
+            presentError("资料窗口仍开着", "如果 Edge 有关闭确认，请先处理提示，再关闭剩余的资料窗口。")
+        }
     }
 
     private func showDockTile(untilExitOf manager: NSRunningApplication) {

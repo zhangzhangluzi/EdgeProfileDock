@@ -16,6 +16,20 @@ final class EdgeProfileDockTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
+    @MainActor
+    func testProfileQuitUsesKernelPeerPIDAndReturnsWindowResult() async throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let server = try XCTUnwrap(ProfileQuitServer { peerPID, reply in
+            XCTAssertEqual(peerPID, pid)
+            reply(.stillOpen)
+        })
+        let path = server.path
+        let result = await Task.detached {
+            ProfileQuitChannel.request(at: path, from: pid)
+        }.value
+        withExtendedLifetime(server) { XCTAssertEqual(result, .stillOpen) }
+    }
+
     private func profile(_ name: String, browser: EdgeBrowser = .edge, directory: String = "Default") -> EdgeProfile {
         EdgeProfile(browser: browser, directory: directory, displayName: name, account: "", isAvailable: true, avatarURL: nil)
     }
@@ -96,7 +110,7 @@ final class EdgeProfileDockTests: XCTestCase {
         try LauncherBuilder.upgradeRuntime(for: launcher, using: stub, in: directory)
         let updated = try XCTUnwrap(NSDictionary(contentsOf: infoURL))
         XCTAssertEqual(updated["CFBundleIdentifier"] as? String, identifier)
-        XCTAssertEqual(updated["CFBundleVersion"] as? String, "8")
+        XCTAssertEqual(updated["CFBundleVersion"] as? String, "9")
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: app.path)[.systemFileNumber] as? NSNumber, identity)
         XCTAssertEqual(try Data(contentsOf: iconURL), icon)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/EdgeProfileLauncher").path))

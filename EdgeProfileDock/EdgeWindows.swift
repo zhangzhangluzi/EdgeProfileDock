@@ -114,6 +114,21 @@ final class EdgeWindows: @unchecked Sendable {
         }
     }
 
+    func close(_ directory: String, profiles: [EdgeProfile], deadline: TimeInterval) async -> ProfileQuitResult {
+        await onQueue {
+            if self.application.isTerminated { return .closed }
+            self.updateProfiles(profiles)
+            let budget = WindowQueryBudget(deadline: deadline)
+            do {
+                return try self.close(directory, using: budget)
+            } catch WindowQueryBudget.Failure.accessibilityRequired {
+                return .accessibilityRequired
+            } catch {
+                return self.application.isTerminated ? .closed : .unavailable
+            }
+        }
+    }
+
     private func onQueue<T>(_ operation: @escaping () -> T) async -> T {
         await withCheckedContinuation { continuation in
             queue.async { continuation.resume(returning: operation()) }
@@ -286,6 +301,33 @@ final class EdgeWindows: @unchecked Sendable {
         // Edge 可能已接到开窗动作，即便 AX 返回超时也防止连续点击创建重复窗口。
         openingUntil[directory] = now + 8
         return .handled
+    }
+
+    private func close(_ directory: String, using budget: WindowQueryBudget) throws -> ProfileQuitResult {
+        guard profiles.contains(where: { $0.directory == directory }),
+              var mapping = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return .unavailable }
+        guard let targets = mapping[directory], !targets.isEmpty else {
+            return windows.contains(where: { $0.profileName == nil }) ? .unavailable : .closed
+        }
+
+        for target in targets {
+            if application.isTerminated { return .closed }
+            guard mapping[directory]?.contains(where: { CFEqual($0, target) }) == true else { continue }
+            guard let button: AXUIElement = try attribute(target, kAXCloseButtonAttribute, using: budget),
+                  (try attribute(button, kAXEnabledAttribute, using: budget) as Bool?) != false else { return .stillOpen }
+            let result = try budget.accessibilityCall(on: button) { AXUIElementPerformAction(button, kAXPressAction as CFString) }
+            guard result == .success || result == .cannotComplete else { return .stillOpen }
+
+            // 关窗可能弹出页面确认。等待目标真的消失，再处理该资料的下一个窗口。
+            while mapping[directory]?.contains(where: { CFEqual($0, target) }) == true {
+                if application.isTerminated { return .closed }
+                guard budget.deadline - budget.now() > 0.15 else { return .stillOpen }
+                Thread.sleep(forTimeInterval: 0.08)
+                guard let observed = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return .stillOpen }
+                mapping = observed
+            }
+        }
+        return mapping[directory]?.isEmpty != false ? .closed : .stillOpen
     }
 
     private func focus(_ window: AXUIElement, using budget: WindowQueryBudget) throws -> Bool {
