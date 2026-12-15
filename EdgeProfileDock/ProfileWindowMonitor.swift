@@ -2,6 +2,16 @@ import AppKit
 import ApplicationServices
 import Combine
 
+struct ProfileOpenRetry {
+    private var retried = false
+
+    mutating func take(for result: WindowDock.OpenResult, remaining: TimeInterval) -> Bool {
+        guard !retried, result == .unavailable, remaining >= 0.5 else { return false }
+        retried = true
+        return true
+    }
+}
+
 struct LauncherRetryState {
     private(set) var attempts = 0
     private(set) var retryAfter: TimeInterval = 0
@@ -575,8 +585,9 @@ final class ProfileWindowMonitor: ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: timeout)
 
-        let open: (ProfileResult) -> Void = { [weak self] result in
-            guard let self, !finished else { return }
+        var retry = ProfileOpenRetry()
+        func open(_ result: ProfileResult) {
+            guard !finished else { return }
             waitingForProfiles = false
             guard case .success(let profiles) = result else {
                 timeout.cancel()
@@ -599,6 +610,16 @@ final class ProfileWindowMonitor: ObservableObject {
                 let result = await tracker.open(
                     launcher.profileDirectory, profiles: profiles, existingOnly: existingOnly, deadline: deadline
                 )
+                guard !finished else { return }
+                if let self, !existingOnly,
+                   retry.take(for: result, remaining: deadline - ProcessInfo.processInfo.systemUptime) {
+                    // 给 Edge 时间更新窗口列表，沿用第一次请求的截止时间。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        guard !finished else { return }
+                        self.loadProfiles(for: browser, then: open)
+                    }
+                    return
+                }
                 timeout.cancel()
                 finish(result)
                 guard let self else { return }

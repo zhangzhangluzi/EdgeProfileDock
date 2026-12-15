@@ -4,6 +4,16 @@ import XCTest
 @testable import EdgeProfileDock
 
 final class EdgeProfileDockTests: XCTestCase {
+    func testProfileOpenRetriesOnlyOnceWithinDeadline() {
+        var retry = ProfileOpenRetry()
+        XCTAssertFalse(retry.take(for: .handled, remaining: 2))
+        XCTAssertFalse(retry.take(for: .browserClosed, remaining: 2))
+        XCTAssertFalse(retry.take(for: .accessibilityRequired, remaining: 2))
+        XCTAssertFalse(retry.take(for: .unavailable, remaining: 0.4))
+        XCTAssertTrue(retry.take(for: .unavailable, remaining: 1))
+        XCTAssertFalse(retry.take(for: .unavailable, remaining: 0.8))
+    }
+
     private var directory: URL!
 
     override func setUpWithError() throws {
