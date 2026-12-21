@@ -7,19 +7,51 @@ struct WindowQueryBudget {
 
     enum Failure: Error { case deadline, accessibilityRequired, unavailable }
 
-    func call<T>(on element: AXUIElement? = nil, _ operation: () -> T) throws -> T {
+    func call<T>(on element: AXUIElement? = nil, _ operation: () throws -> T) throws -> T {
         let remaining = deadline - now()
         guard remaining >= 0.03 else { throw Failure.deadline }
         if let element {
             AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.25)))
         }
-        return operation()
+        return try operation()
+    }
+
+    func readAttribute(on element: AXUIElement? = nil, _ operation: () -> AXError) throws -> AXError {
+        let result = try accessibilityCall(on: element, operation)
+        // Edge 暂停时读取超时，不能把缺失的属性当作窗口或资料已经消失。
+        if result == .cannotComplete { throw Failure.unavailable }
+        return result
     }
 
     func accessibilityCall(on element: AXUIElement? = nil, _ operation: () -> AXError) throws -> AXError {
         let result = try call(on: element, operation)
         if result == .apiDisabled { throw Failure.accessibilityRequired }
         return result
+    }
+}
+
+extension WindowQueryBudget {
+    // 仅重试读取。按下关闭按钮即使超时也可能已经生效。
+    func quitRead<T>(pause: (TimeInterval) -> Void = Thread.sleep(forTimeInterval:),
+                     _ read: () throws -> T?) throws -> T {
+        while true {
+            do {
+                if let value = try call(read) { return value }
+            } catch Failure.unavailable {}
+            guard deadline - now() > 0.15 else { throw Failure.unavailable }
+            pause(0.10)
+        }
+    }
+
+    func closeOnce(press: () throws -> AXError, isOpen: () throws -> Bool?,
+                   pause: (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) throws -> ProfileQuitResult {
+        let result = try press()
+        guard result == .success || result == .cannotComplete else { return .unavailable }
+        while true {
+            guard try quitRead(pause: pause, isOpen) else { return .closed }
+            guard deadline - now() > 0.15 else { return .stillOpen }
+            pause(0.10)
+        }
     }
 }
 
@@ -304,28 +336,31 @@ final class EdgeWindows: @unchecked Sendable {
     }
 
     private func close(_ directory: String, using budget: WindowQueryBudget) throws -> ProfileQuitResult {
-        guard profiles.contains(where: { $0.directory == directory }),
-              var mapping = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return .unavailable }
-        guard let targets = mapping[directory], !targets.isEmpty else {
-            return windows.contains(where: { $0.profileName == nil }) ? .unavailable : .closed
+        guard profiles.contains(where: { $0.directory == directory }) else { return .unavailable }
+        func snapshot() throws -> [String: [AXUIElement]]? {
+            if application.isTerminated { return [:] }
+            guard let current = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return nil }
+            if current[directory] == nil && windows.contains(where: { $0.profileName == nil }) { return nil }
+            return current
         }
-
+        var mapping = try budget.quitRead { try snapshot() }
+        let targets = mapping[directory] ?? []
         for target in targets {
             if application.isTerminated { return .closed }
             guard mapping[directory]?.contains(where: { CFEqual($0, target) }) == true else { continue }
-            guard let button: AXUIElement = try attribute(target, kAXCloseButtonAttribute, using: budget),
-                  (try attribute(button, kAXEnabledAttribute, using: budget) as Bool?) != false else { return .stillOpen }
-            let result = try budget.accessibilityCall(on: button) { AXUIElementPerformAction(button, kAXPressAction as CFString) }
-            guard result == .success || result == .cannotComplete else { return .stillOpen }
-
-            // 关窗可能弹出页面确认。等待目标真的消失，再处理该资料的下一个窗口。
-            while mapping[directory]?.contains(where: { CFEqual($0, target) }) == true {
-                if application.isTerminated { return .closed }
-                guard budget.deadline - budget.now() > 0.15 else { return .stillOpen }
-                Thread.sleep(forTimeInterval: 0.08)
-                guard let observed = try byProfileDirectory(using: budget, refreshUnresolved: true) else { return .stillOpen }
-                mapping = observed
+            let button: AXUIElement = try budget.quitRead {
+                guard let button: AXUIElement = try attribute(target, kAXCloseButtonAttribute, using: budget),
+                      (try attribute(button, kAXEnabledAttribute, using: budget) as Bool?) != false else { return nil }
+                return button
             }
+            let result = try budget.closeOnce(press: {
+                try budget.accessibilityCall(on: button) { AXUIElementPerformAction(button, kAXPressAction as CFString) }
+            }, isOpen: {
+                guard let observed = try snapshot() else { return nil }
+                mapping = observed
+                return observed[directory]?.contains(where: { CFEqual($0, target) }) == true
+            })
+            guard result == .closed else { return result }
         }
         return mapping[directory]?.isEmpty != false ? .closed : .stillOpen
     }
@@ -378,7 +413,7 @@ final class EdgeWindows: @unchecked Sendable {
 
     private func attribute<T>(_ element: AXUIElement, _ key: String, using budget: WindowQueryBudget) throws -> T? {
         var value: CFTypeRef?
-        let result = try budget.accessibilityCall(on: element) { AXUIElementCopyAttributeValue(element, key as CFString, &value) }
+        let result = try budget.readAttribute(on: element) { AXUIElementCopyAttributeValue(element, key as CFString, &value) }
         return result == .success ? value as? T : nil
     }
 

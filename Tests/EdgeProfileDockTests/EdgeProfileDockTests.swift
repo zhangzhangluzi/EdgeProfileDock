@@ -4,6 +4,52 @@ import XCTest
 @testable import EdgeProfileDock
 
 final class EdgeProfileDockTests: XCTestCase {
+    func testQuitRecoversWithoutPressingTwice() throws {
+        var now = 0.0
+        let budget = WindowQueryBudget(deadline: 8, now: { now })
+        var presses = 0
+        let result = try budget.closeOnce(press: {
+            presses += 1
+            return .cannotComplete
+        }, isOpen: {
+            if now < 2 { throw WindowQueryBudget.Failure.unavailable }
+            if now < 4 { return nil }
+            return now < 5
+        }, pause: { now += $0 })
+        XCTAssertEqual(result, .closed)
+        XCTAssertEqual(presses, 1)
+    }
+
+    func testQuitDistinguishesMissingResponseFromOpenWindow() throws {
+        var now = 0.0
+        let budget = WindowQueryBudget(deadline: 1, now: { now })
+        XCTAssertThrowsError(try budget.closeOnce(press: { .success }, isOpen: { nil }, pause: { now += $0 })) {
+            XCTAssertEqual($0 as? WindowQueryBudget.Failure, .unavailable)
+        }
+        now = 0
+        XCTAssertEqual(try budget.closeOnce(press: { .success }, isOpen: { true }, pause: { now += $0 }), .stillOpen)
+        XCTAssertLessThanOrEqual(now, 1)
+    }
+
+    func testQuitRetriesMissingButtonButStopsOnPermissionError() throws {
+        var now = 0.0
+        let budget = WindowQueryBudget(deadline: 1, now: { now })
+        let button: Int = try budget.quitRead(pause: { now += $0 }) { now < 0.2 ? nil : 1 }
+        XCTAssertEqual(button, 1)
+        XCTAssertThrowsError(try budget.quitRead(pause: { _ in XCTFail() }) { () -> Int? in
+            throw WindowQueryBudget.Failure.accessibilityRequired
+        })
+    }
+
+    func testTimedOutReadAbortsScanButDoesNotRepeatActions() throws {
+        let budget = WindowQueryBudget(deadline: 1, now: { 0 })
+        XCTAssertThrowsError(try budget.readAttribute { .cannotComplete }) {
+            XCTAssertEqual($0 as? WindowQueryBudget.Failure, .unavailable)
+        }
+        XCTAssertEqual(try budget.readAttribute { .noValue }, .noValue)
+        XCTAssertEqual(try budget.accessibilityCall { .cannotComplete }, .cannotComplete)
+    }
+
     func testProfileOpenRetriesOnlyOnceWithinDeadline() {
         var retry = ProfileOpenRetry()
         XCTAssertFalse(retry.take(for: .handled, remaining: 2))
@@ -120,7 +166,7 @@ final class EdgeProfileDockTests: XCTestCase {
         try LauncherBuilder.upgradeRuntime(for: launcher, using: stub, in: directory)
         let updated = try XCTUnwrap(NSDictionary(contentsOf: infoURL))
         XCTAssertEqual(updated["CFBundleIdentifier"] as? String, identifier)
-        XCTAssertEqual(updated["CFBundleVersion"] as? String, "9")
+        XCTAssertEqual(updated["CFBundleVersion"] as? String, "10")
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: app.path)[.systemFileNumber] as? NSNumber, identity)
         XCTAssertEqual(try Data(contentsOf: iconURL), icon)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/EdgeProfileLauncher").path))

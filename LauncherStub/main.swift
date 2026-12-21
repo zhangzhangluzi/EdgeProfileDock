@@ -7,6 +7,7 @@ final class StubApp: NSObject, NSApplicationDelegate {
     private var managerExit: DispatchSourceProcess?
     private var replyTimeout: DispatchWorkItem?
     private var quitEndpoint: (path: String, managerPID: pid_t)?
+    private var quitAlert: NSAlert?
     private var quittingProfile = false
     private var browser: EdgeBrowser {
         EdgeBrowser(rawValue: Bundle.main.object(forInfoDictionaryKey: "EPDBrowser") as? String ?? "") ?? .edge
@@ -46,6 +47,7 @@ final class StubApp: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard managerExit != nil, isDockQuit else { return .terminateNow }
         guard !quittingProfile else { return .terminateLater }
+        dismissQuitAlert()
         quittingProfile = true
         let endpoint = quitEndpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -73,11 +75,11 @@ final class StubApp: NSObject, NSApplicationDelegate {
         case .closed:
             break
         case .accessibilityRequired:
-            presentError("无法退出资料", "请在系统设置中为 EdgeProfileDock 开启辅助功能权限，再试一次。")
+            showQuitAlert("无法退出资料", "请在系统设置中为 EdgeProfileDock 开启辅助功能权限，再试一次。")
         case .unavailable:
-            presentError("无法退出资料", "无法确认该资料的窗口。请打开 EdgeProfileDock 刷新资料后重试。")
+            showQuitAlert("无法退出资料", "未能确认关窗结果。请切到该资料查看窗口状态，如仍开着可再次退出。")
         case .stillOpen:
-            presentError("资料窗口仍开着", "如果 Edge 有关闭确认，请先处理提示，再关闭剩余的资料窗口。")
+            showQuitAlert("资料窗口仍开着", "Edge 仍显示该资料的窗口。请切到该窗口查看，处理完后可再次退出。")
         }
     }
 
@@ -178,6 +180,27 @@ final class StubApp: NSObject, NSApplicationDelegate {
             presentError("无法打开资料", error)
         }
         NSApp.terminate(nil)
+    }
+
+    // 迟到的关窗通知仍可让管理端退出头像，避免提示框阻塞退出。
+    private func showQuitAlert(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let button = alert.addButton(withTitle: "好")
+        button.target = self
+        button.action = #selector(dismissQuitAlert)
+        quitAlert = alert
+        alert.window.center()
+        alert.window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak alert] in
+            if self?.quitAlert === alert { self?.dismissQuitAlert() }
+        }
+    }
+
+    @objc private func dismissQuitAlert() {
+        quitAlert?.window.orderOut(nil)
+        quitAlert = nil
     }
 
     private func presentError(_ title: String, _ message: String) {

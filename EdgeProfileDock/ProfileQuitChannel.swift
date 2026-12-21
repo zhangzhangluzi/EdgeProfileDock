@@ -10,12 +10,13 @@ enum ProfileQuitResult: UInt8 {
 }
 
 enum ProfileQuitChannel {
+    static let closeTimeout: TimeInterval = 8
     static func request(at path: String, from managerPID: pid_t) -> ProfileQuitResult {
         let socket = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socket >= 0 else { return .unavailable }
         defer { Darwin.close(socket) }
 
-        var timeout = timeval(tv_sec: 6, tv_usec: 0)
+        var timeout = timeval(tv_sec: Int(closeTimeout) + 2, tv_usec: 0)
         guard setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
               withAddress(path, { connect(socket, $0, $1) }) == 0,
               peerPID(socket) == managerPID else { return .unavailable }

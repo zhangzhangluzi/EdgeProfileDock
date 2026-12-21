@@ -493,7 +493,7 @@ final class ProfileWindowMonitor: ObservableObject {
         guard case .success(let profiles) = profileResults[browser] else { reply(.unavailable); return }
 
         let tracker = tracker(for: browser, application: app)
-        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        let deadline = ProcessInfo.processInfo.systemUptime + ProfileQuitChannel.closeTimeout
         closing.insert(id)
         Task { [weak self] in
             let result = await tracker.close(launcher.profileDirectory, profiles: profiles, deadline: deadline)
