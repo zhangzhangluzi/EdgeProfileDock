@@ -50,6 +50,19 @@ final class EdgeProfileDockTests: XCTestCase {
         XCTAssertEqual(try budget.accessibilityCall { .cannotComplete }, .cannotComplete)
     }
 
+    func testFocusRetryKeepsExistingOnlyAndDropsObsoleteRequests() {
+        let request = UUID()
+        func action(_ latest: UUID, enabled: Bool = true) -> ProfileOpenRetry.Action? {
+            ProfileOpenRetry.action(existingOnly: true, request: request, latest: latest, enabled: enabled)
+        }
+        XCTAssertEqual(action(request), .focusExisting)
+        XCTAssertNil(action(UUID()))
+        XCTAssertNil(action(request, enabled: false))
+        XCTAssertEqual(ProfileOpenRetry.action(
+            existingOnly: false, request: request, latest: UUID(), enabled: false
+        ), .reloadProfiles)
+    }
+
     func testProfileOpenRetriesOnlyOnceWithinDeadline() {
         var retry = ProfileOpenRetry()
         XCTAssertFalse(retry.take(for: .handled, remaining: 2))

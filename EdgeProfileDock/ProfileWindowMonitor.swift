@@ -1,8 +1,16 @@
 import AppKit
 import ApplicationServices
 import Combine
+import OSLog
 
 struct ProfileOpenRetry {
+    enum Action { case focusExisting, reloadProfiles }
+
+    static func action(existingOnly: Bool, request: UUID, latest: UUID, enabled: Bool) -> Action? {
+        guard existingOnly else { return .reloadProfiles }
+        return enabled && request == latest ? .focusExisting : nil
+    }
+
     private var retried = false
 
     mutating func take(for result: WindowDock.OpenResult, remaining: TimeInterval) -> Bool {
@@ -86,6 +94,8 @@ final class ProfileWindowMonitor: ObservableObject {
     private var refreshWork: DispatchWorkItem?
     private var followUpsRemaining = 3
     private var showingFocusError = false
+    private var latestOpen = UUID()
+    private let focusLog = Logger(subsystem: "com.local.EdgeProfileDock", category: "focus")
     /// 首次读取资料完成、启动器列表就绪前收到的打开请求。
     private var configured = false
     private var waitingRequests: [Notification] = []
@@ -484,6 +494,7 @@ final class ProfileWindowMonitor: ObservableObject {
             return
         }
         guard hasAccessibility else { reply(.accessibilityRequired); return }
+        latestOpen = UUID()
         let browser = launcher.browser
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else {
@@ -557,9 +568,17 @@ final class ProfileWindowMonitor: ObservableObject {
     private func openProfile(
         _ launcher: CreatedLauncher, existingOnly: Bool, completion: @escaping (WindowDock.OpenResult) -> Void
     ) {
+        let request = UUID()
+        latestOpen = request
+        func retryAction() -> ProfileOpenRetry.Action? {
+            ProfileOpenRetry.action(
+                existingOnly: existingOnly, request: request, latest: self.latestOpen, enabled: self.isEnabled
+            )
+        }
         let browser = launcher.browser
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else {
+            if existingOnly { focusLog.error("Switch failed: browser closed") }
             completion(.browserClosed)
             return
         }
@@ -570,6 +589,10 @@ final class ProfileWindowMonitor: ObservableObject {
         func finish(_ result: WindowDock.OpenResult) {
             guard !finished else { return }
             finished = true
+            if retryAction() == nil { completion(.handled); return }
+            if existingOnly && result != .handled {
+                self.focusLog.error("Switch failed: \(result.rawValue, privacy: .public), remaining ms: \(Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000))")
+            }
             completion(result)
         }
 
@@ -587,7 +610,7 @@ final class ProfileWindowMonitor: ObservableObject {
 
         var retry = ProfileOpenRetry()
         func open(_ result: ProfileResult) {
-            guard !finished else { return }
+            guard !finished, retryAction() != nil else { return }
             waitingForProfiles = false
             guard case .success(let profiles) = result else {
                 timeout.cancel()
@@ -607,16 +630,22 @@ final class ProfileWindowMonitor: ObservableObject {
             }
             let tracker = self.tracker(for: browser, application: app)
             Task { [weak self] in
+                guard !finished, retryAction() != nil else { return }
                 let result = await tracker.open(
                     launcher.profileDirectory, profiles: profiles, existingOnly: existingOnly, deadline: deadline
                 )
                 guard !finished else { return }
-                if let self, !existingOnly,
+                if let self, retryAction() != nil,
                    retry.take(for: result, remaining: deadline - ProcessInfo.processInfo.systemUptime) {
                     // 给 Edge 时间更新窗口列表，沿用第一次请求的截止时间。
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                        guard !finished else { return }
-                        self.loadProfiles(for: browser, then: open)
+                        guard !finished, let action = retryAction() else { return }
+                        if action == .focusExisting {
+                            self.focusLog.notice("Retrying existing window after unavailable")
+                            open(.success(profiles))
+                        } else {
+                            self.loadProfiles(for: browser, then: open)
+                        }
                     }
                     return
                 }
